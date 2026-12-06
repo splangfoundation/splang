@@ -60,6 +60,7 @@ void TypeChecker::visit(const ast::IdentifierExpr& node) {
             m_currentExprType = m_typeCtx.getError();
             return;
         }
+        recordCaptureIfOuter("this", m_currentEnclosingClass, /*isThis=*/true);
         m_currentExprType = m_currentEnclosingClass;
         return;
     }
@@ -70,12 +71,16 @@ void TypeChecker::visit(const ast::IdentifierExpr& node) {
             m_currentExprType = m_typeCtx.getError();
             return;
         }
+        recordCaptureIfOuter("this", m_currentEnclosingClass, /*isThis=*/true);
         m_currentExprType = m_currentEnclosingClass->getSuperclass();
         return;
     }
 
     auto sym = m_symbolTable.lookup(name);
     if (sym) {
+        if (sym->isVariable()) {
+            recordCaptureIfOuter(name, sym->getType());
+        }
         m_currentExprType = sym->getType();
         return;
     }
@@ -84,6 +89,7 @@ void TypeChecker::visit(const ast::IdentifierExpr& node) {
     if (m_currentEnclosingClass) {
         auto fieldOpt = m_currentEnclosingClass->findField(name);
         if (fieldOpt.has_value()) {
+            recordCaptureIfOuter("this", m_currentEnclosingClass, /*isThis=*/true);
             m_currentExprType = fieldOpt->type;
             return;
         }
@@ -485,6 +491,7 @@ void TypeChecker::visit(const ast::CallExpr& node) {
                 }
                 auto resolved = resolveOverload(methodCandidates, argTypes, node.getLocation(), fnName);
                 if (resolved) {
+                    recordCaptureIfOuter("this", m_currentEnclosingClass, /*isThis=*/true);
                     m_nodeCallTargets[&node] = resolved;
                     m_currentExprType = wrapAsyncReturn(resolved, resolved->getFunctionType()->getReturnType());
                 } else {
@@ -504,6 +511,9 @@ void TypeChecker::visit(const ast::CallExpr& node) {
         // Check if identifier is a variable holding a function
         auto sym = m_symbolTable.lookup(fnName);
         if (sym && sym->getType() && sym->getType()->isFunction()) {
+            if (sym->isVariable()) {
+                recordCaptureIfOuter(fnName, sym->getType());
+            }
             auto fnType = std::static_pointer_cast<FunctionType>(sym->getType());
             m_currentExprType = fnType->getReturnType();
             return;
@@ -1146,8 +1156,52 @@ void TypeChecker::visit(const ast::MapExpr& node) {
     m_currentExprType = m_typeCtx.getMapType(keyType, valType);
 }
 
+void TypeChecker::recordCaptureIfOuter(const std::string& name, const TypePtr& type, bool isThis) {
+    if (m_lambdaCaptureStack.empty() || !type) return;
+
+    ScopePtr declaringScope = nullptr;
+    if (!isThis) {
+        for (ScopePtr cur = m_symbolTable.getCurrentScope(); cur != nullptr; cur = cur->getParent()) {
+            if (cur->lookupLocal(name) != nullptr) {
+                declaringScope = cur;
+                break;
+            }
+        }
+        // Global/module variables live in LLVM globals and do not need closure capture.
+        if (!declaringScope ||
+            declaringScope->getKind() == ScopeKind::Global ||
+            declaringScope->getKind() == ScopeKind::Module) {
+            return;
+        }
+    }
+
+    // Map each active lambda's entry scope to its stack index so we can walk
+    // outward from the current scope and stop as soon as we hit declaringScope.
+    std::unordered_map<const Scope*, size_t> scopeToFrame;
+    for (size_t i = 0; i < m_lambdaCaptureStack.size(); ++i) {
+        scopeToFrame[m_lambdaCaptureStack[i].lambdaScope.get()] = i;
+    }
+
+    for (ScopePtr cur = m_symbolTable.getCurrentScope(); cur != nullptr; cur = cur->getParent()) {
+        if (!isThis && cur == declaringScope) {
+            break;
+        }
+        auto it = scopeToFrame.find(cur.get());
+        if (it != scopeToFrame.end()) {
+            auto& frame = m_lambdaCaptureStack[it->second];
+            if (frame.capturedNames.insert(name).second) {
+                frame.captures.push_back({name, type});
+            }
+        }
+    }
+}
+
 void TypeChecker::visit(const ast::LambdaExpr& node) {
     m_symbolTable.enterScope(ScopeKind::Function);
+    LambdaScopeFrame frame;
+    frame.expr = &node;
+    frame.lambdaScope = m_symbolTable.getCurrentScope();
+    m_lambdaCaptureStack.push_back(std::move(frame));
 
     std::vector<TypePtr> paramTypes;
     for (const auto& param : node.getParams()) {
@@ -1194,6 +1248,10 @@ void TypeChecker::visit(const ast::LambdaExpr& node) {
     }
 
     m_currentFunctionReturnType = prevReturnType;
+    if (!m_lambdaCaptureStack.empty()) {
+        m_lambdaCaptures[&node] = std::move(m_lambdaCaptureStack.back().captures);
+        m_lambdaCaptureStack.pop_back();
+    }
     m_symbolTable.exitScope();
 
     if (!returnType || returnType->isError()) returnType = m_typeCtx.getInt();

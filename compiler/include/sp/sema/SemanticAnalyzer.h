@@ -48,6 +48,10 @@ public:
         return m_typeChecker.getCallTarget(expr);
     }
 
+    [[nodiscard]] const std::vector<LambdaCaptureInfo>& getLambdaCaptures(const ast::LambdaExpr* expr) const {
+        return m_typeChecker.getLambdaCaptures(expr);
+    }
+
 private:
     diagnostics::DiagnosticEngine& m_diagnostics;
     TypeContext m_typeCtx;

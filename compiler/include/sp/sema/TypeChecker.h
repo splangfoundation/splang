@@ -9,9 +9,15 @@
 #include "sp/sema/SymbolTable.h"
 #include "sp/sema/Type.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sp::sema {
+
+struct LambdaCaptureInfo {
+    std::string name;
+    TypePtr type;
+};
 
 class TypeChecker : public ast::ASTVisitor {
 public:
@@ -37,6 +43,14 @@ public:
         auto it = m_nodeCallTargets.find(expr);
         if (it != m_nodeCallTargets.end()) return it->second;
         return nullptr;
+    }
+
+    // Phase 1 (v4.1.1): ordered list of variables captured from enclosing
+    // scopes by a LambdaExpr (empty for non-capturing lambdas).
+    [[nodiscard]] const std::vector<LambdaCaptureInfo>& getLambdaCaptures(const ast::LambdaExpr* expr) const {
+        static const std::vector<LambdaCaptureInfo> kEmpty;
+        auto it = m_lambdaCaptures.find(expr);
+        return (it != m_lambdaCaptures.end()) ? it->second : kEmpty;
     }
 
     // Expressions
@@ -109,6 +123,15 @@ private:
         bool reportErrors = true
     );
 
+    void recordCaptureIfOuter(const std::string& name, const TypePtr& type, bool isThis = false);
+
+    struct LambdaScopeFrame {
+        const ast::LambdaExpr* expr{nullptr};
+        ScopePtr lambdaScope;
+        std::vector<LambdaCaptureInfo> captures;
+        std::unordered_set<std::string> capturedNames;
+    };
+
     TypeContext& m_typeCtx;
     SymbolTable& m_symbolTable;
     diagnostics::DiagnosticEngine& m_diagnostics;
@@ -124,6 +147,8 @@ private:
 
     std::unordered_map<const ast::ExpressionNode*, TypePtr> m_nodeTypes;
     std::unordered_map<const ast::CallExpr*, std::shared_ptr<FunctionSymbol>> m_nodeCallTargets;
+    std::vector<LambdaScopeFrame> m_lambdaCaptureStack;
+    std::unordered_map<const ast::LambdaExpr*, std::vector<LambdaCaptureInfo>> m_lambdaCaptures;
 };
 
 } // namespace sp::sema
