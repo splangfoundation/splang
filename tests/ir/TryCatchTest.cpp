@@ -241,22 +241,27 @@ TEST(TryCatchTest, TypedCatchDispatchLowers) {
     EXPECT_TRUE(hasInstruction(ir, "catch_nomatch"));
 }
 
-TEST(TryCatchTest, BreakOutOfTryWithFinallyFailsLoudly) {
+TEST(TryCatchTest, BreakAndContinueOutOfTryWithFinallyCompile) {
     const std::string source = R"(
         fn main() {
             var i = 0;
             while (i < 3) {
+                i = i + 1;
                 try {
+                    if (i == 1) {
+                        continue;
+                    }
                     break;
                 } finally {
                     println("fin");
                 }
-                i = i + 1;
             }
         }
     )";
     auto module = compileToIR(source);
-    EXPECT_EQ(module, nullptr);
+    ASSERT_NE(module, nullptr);
+    std::string ir = dumpIR(*module);
+    EXPECT_TRUE(hasInstruction(ir, "sp_rt_println"));
 }
 
 TEST(TryCatchTest, BreakOfInnerLoopInsideTryIsAllowed) {

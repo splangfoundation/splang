@@ -4329,47 +4329,62 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
     }
 }
 
+void IRBuilder::emitLoopExitWithFinally(bool isBreak) {
+    size_t loopStackDepth = isBreak ? m_breakStack.size() : m_continueStack.size();
+    size_t loopRefDepth = isBreak
+        ? (!m_breakScopeDepths.empty() ? m_breakScopeDepths.back() : 0)
+        : (!m_continueScopeDepths.empty() ? m_continueScopeDepths.back() : 0);
+
+    std::vector<TryFrame> exitedFrames;
+    size_t emittedDropsFrom = m_refCountedScopes.size();
+    while (!m_tryStack.empty() &&
+           loopStackDepth <= (isBreak ? m_tryStack.back().breakDepth : m_tryStack.back().continueDepth)) {
+        TryFrame frame = m_tryStack.back();
+        m_tryStack.pop_back();
+        exitedFrames.push_back(frame);
+
+        if (frame.refScopeDepth < emittedDropsFrom) {
+            for (size_t idx = emittedDropsFrom; idx > frame.refScopeDepth; --idx) {
+                emitScopeDrops(idx - 1);
+            }
+            emittedDropsFrom = frame.refScopeDepth;
+        }
+        if (frame.finallyAST && m_currentBlock && !m_currentBlock->hasTerminator()) {
+            frame.finallyAST->accept(*this);
+        }
+        if (!m_currentBlock || m_currentBlock->hasTerminator()) break;
+    }
+
+    for (auto it = exitedFrames.rbegin(); it != exitedFrames.rend(); ++it) {
+        m_tryStack.push_back(*it);
+    }
+
+    if (m_currentBlock && !m_currentBlock->hasTerminator()) {
+        if (loopRefDepth < emittedDropsFrom) {
+            for (size_t idx = emittedDropsFrom; idx > loopRefDepth; --idx) {
+                emitScopeDrops(idx - 1);
+            }
+        }
+    }
+}
+
 void IRBuilder::visit(const ast::BreakStmt& node) {
     (void)node;
     if (!m_breakStack.empty()) {
-        // Phase 3 slice B: a break that would leave a try with a
-        // finally must run the finally first, which this lowering does
-        // not support yet. Fail loudly instead of silently skipping
-        // the finally. (A break of a loop entered *inside* the try
-        // does not leave it, so it is allowed.)
-        for (const auto& frame : m_tryStack) {
-            if (frame.finallyBlock && m_breakStack.size() <= frame.breakDepth) {
-                reportUnsupported(node.getLocation(), "break inside try with finally",
-                                  "break out of a try block with a finally clause is not supported yet; restructure the loop or move the finally");
-                return;
-            }
+        emitLoopExitWithFinally(/*isBreak=*/true);
+        if (m_currentBlock && !m_currentBlock->hasTerminator()) {
+            m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_breakStack.back()));
         }
-        if (!m_breakScopeDepths.empty()) {
-            emitThrowScopeDrops(m_breakScopeDepths.back());
-        } else if (!m_refCountedScopes.empty()) {
-            emitScopeDrops(m_refCountedScopes.size() - 1);
-        }
-        m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_breakStack.back()));
     }
 }
 
 void IRBuilder::visit(const ast::ContinueStmt& node) {
     (void)node;
     if (!m_continueStack.empty()) {
-        // Phase 3 slice B: same rule as break (see above).
-        for (const auto& frame : m_tryStack) {
-            if (frame.finallyBlock && m_continueStack.size() <= frame.continueDepth) {
-                reportUnsupported(node.getLocation(), "continue inside try with finally",
-                                  "continue out of a try block with a finally clause is not supported yet; restructure the loop or move the finally");
-                return;
-            }
+        emitLoopExitWithFinally(/*isBreak=*/false);
+        if (m_currentBlock && !m_currentBlock->hasTerminator()) {
+            m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_continueStack.back()));
         }
-        if (!m_continueScopeDepths.empty()) {
-            emitThrowScopeDrops(m_continueScopeDepths.back());
-        } else if (!m_refCountedScopes.empty()) {
-            emitScopeDrops(m_refCountedScopes.size() - 1);
-        }
-        m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_continueStack.back()));
     }
 }
 
@@ -4422,6 +4437,7 @@ void IRBuilder::visit(const ast::TryCatchStmt& node) {
     frame.catchBlock = catchBB;
     frame.finallyBlock = finallyBB;
     frame.mergeBlock = mergeBB;
+    frame.finallyAST = hasFinally ? node.getFinallyBlock() : nullptr;
     frame.breakDepth = m_breakStack.size();
     frame.continueDepth = m_continueStack.size();
     frame.refScopeDepth = m_refCountedScopes.size();
@@ -4611,6 +4627,7 @@ void IRBuilder::visit(const ast::TryCatchStmt& node) {
             catchFrame.catchBlock = nullptr;
             catchFrame.finallyBlock = finallyBB;
             catchFrame.mergeBlock = mergeBB;
+            catchFrame.finallyAST = hasFinally ? node.getFinallyBlock() : nullptr;
             catchFrame.breakDepth = m_breakStack.size();
             catchFrame.continueDepth = m_continueStack.size();
             catchFrame.refScopeDepth = m_refCountedScopes.size() - 1;

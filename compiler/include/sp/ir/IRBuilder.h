@@ -642,19 +642,13 @@ private:
         IRBasicBlock* catchBlock{nullptr};
         IRBasicBlock* finallyBlock{nullptr};
         IRBasicBlock* mergeBlock{nullptr};
+        const ast::BlockStmt* finallyAST{nullptr};
         // Loop-nesting depths at try entry: a break/continue is "inside"
         // this try only when the loop stack has grown past it (a loop
-        // entered after the try). A break/continue that would exit the
-        // try is rejected loudly when the try has a finally.
+        // entered after the try). A break/continue exiting a try with a
+        // finally executes each exited try's finally inline before branching.
         size_t breakDepth{0};
         size_t continueDepth{0};
-        // Phase 5 slice B: refcounted-scope depth at try entry. A throw
-        // leaving this try releases the refcounted locals of scopes
-        // [refScopeDepth, top) -- the try body's own scopes and any
-        // scopes nested inside it. Scopes below it (locals declared
-        // before the try) stay live: the catch/finally cannot see the
-        // try body's locals, but code after the try/catch can still
-        // use the outer ones.
         size_t refScopeDepth{0};
     };
     std::vector<TryFrame> m_tryStack;
@@ -720,6 +714,7 @@ private:
     // Release refcounted locals in scopes [fromDepth, top): the
     // unwinding drop for a throw leaving the try at fromDepth.
     void emitThrowScopeDrops(size_t fromDepth);
+    void emitLoopExitWithFinally(bool isBreak);
     // Bit-preserving pack of a scalar IR value into i64 (ints: extend,
     // bool/char: zero-extend, float: bitcast via i32, double: bitcast).
     IRValuePtr emitPackThrowScalar(IRValuePtr val, IRTypePtr valType);
