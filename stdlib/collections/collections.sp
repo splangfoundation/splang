@@ -55,6 +55,70 @@ public class ArrayList<T> {
     public fn clear() {
         this.backend.clear();
     }
+
+    public fn map(transform: fn(T) -> T) -> ArrayList<T> {
+        var res = new ArrayList<T>();
+        var i = 0;
+        var n = this.backend.size();
+        while (i < n) {
+            res.push(transform(this.backend.get(i)));
+            i = i + 1;
+        }
+        return res;
+    }
+
+    public fn filter(predicate: fn(T) -> bool) -> ArrayList<T> {
+        var res = new ArrayList<T>();
+        var i = 0;
+        var n = this.backend.size();
+        while (i < n) {
+            var item = this.backend.get(i);
+            if (predicate(item)) {
+                res.push(item);
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    public fn reduce(combine: fn(T, T) -> T, initial: T) -> T {
+        var acc = initial;
+        var i = 0;
+        var n = this.backend.size();
+        while (i < n) {
+            acc = combine(acc, this.backend.get(i));
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    public fn any(predicate: fn(T) -> bool) -> bool {
+        var i = 0;
+        var n = this.backend.size();
+        while (i < n) {
+            if (predicate(this.backend.get(i))) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    public fn all(predicate: fn(T) -> bool) -> bool {
+        var i = 0;
+        var n = this.backend.size();
+        while (i < n) {
+            if (!predicate(this.backend.get(i))) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public fn find(predicate: fn(T) -> bool) -> T? {
+        return this.backend.find(predicate);
+    }
 }
 
 /**
@@ -101,6 +165,45 @@ public class HashMap<K, V> {
 
     public fn clear() {
         this.backend.clear();
+    }
+
+    public fn getOrDefault(key: K, fallback: V) -> V {
+        if (this.backend.contains(key)) {
+            return this.backend[key];
+        }
+        return fallback;
+    }
+
+    public fn keys() -> K[] {
+        return this.backend.keys();
+    }
+
+    public fn values() -> V[] {
+        return this.backend.values();
+    }
+
+    public fn any(predicate: fn(K, V) -> bool) -> bool {
+        for (k in this.backend) {
+            if (predicate(k, this.backend[k])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public fn all(predicate: fn(K, V) -> bool) -> bool {
+        for (k in this.backend) {
+            if (!predicate(k, this.backend[k])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public fn forEach(action: fn(K, V) -> void) {
+        for (k in this.backend) {
+            action(k, this.backend[k]);
+        }
     }
 }
 
