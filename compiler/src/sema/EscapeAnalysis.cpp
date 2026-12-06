@@ -158,13 +158,12 @@ void EscapeAnalysis::collectIdentifiers(const ast::ExpressionNode* expr, std::ve
         }
         case ast::ASTNodeKind::BinaryExpr: {
             const auto* bin = static_cast<const ast::BinaryExpr*>(expr);
-            collectIdentifiers(&bin->getLeft(), outNames);
-            collectIdentifiers(&bin->getRight(), outNames);
-            break;
-        }
-        case ast::ASTNodeKind::UnaryExpr: {
-            const auto* un = static_cast<const ast::UnaryExpr*>(expr);
-            collectIdentifiers(&un->getOperand(), outNames);
+            // Only null-coalescing passes an operand pointer directly through;
+            // arithmetic/comparisons/boolean ops yield scalars or new strings.
+            if (bin->getOp() == lexer::TokenType::QuestionQuestion) {
+                collectIdentifiers(&bin->getLeft(), outNames);
+                collectIdentifiers(&bin->getRight(), outNames);
+            }
             break;
         }
         case ast::ASTNodeKind::TryExpr: {
@@ -174,20 +173,8 @@ void EscapeAnalysis::collectIdentifiers(const ast::ExpressionNode* expr, std::ve
         }
         case ast::ASTNodeKind::TernaryExpr: {
             const auto* tern = static_cast<const ast::TernaryExpr*>(expr);
-            collectIdentifiers(&tern->getCondition(), outNames);
             collectIdentifiers(&tern->getThenExpr(), outNames);
             collectIdentifiers(&tern->getElseExpr(), outNames);
-            break;
-        }
-        case ast::ASTNodeKind::MemberExpr: {
-            const auto* mem = static_cast<const ast::MemberExpr*>(expr);
-            collectIdentifiers(&mem->getObject(), outNames);
-            break;
-        }
-        case ast::ASTNodeKind::IndexExpr: {
-            const auto* idx = static_cast<const ast::IndexExpr*>(expr);
-            collectIdentifiers(&idx->getObject(), outNames);
-            collectIdentifiers(&idx->getIndex(), outNames);
             break;
         }
         case ast::ASTNodeKind::ArrayExpr: {
@@ -202,14 +189,6 @@ void EscapeAnalysis::collectIdentifiers(const ast::ExpressionNode* expr, std::ve
             for (const auto& entry : mapNode->getEntries()) {
                 collectIdentifiers(entry.first.get(), outNames);
                 collectIdentifiers(entry.second.get(), outNames);
-            }
-            break;
-        }
-        case ast::ASTNodeKind::CallExpr: {
-            const auto* call = static_cast<const ast::CallExpr*>(expr);
-            collectIdentifiers(&call->getCallee(), outNames);
-            for (const auto& arg : call->getArgs()) {
-                collectIdentifiers(arg.get(), outNames);
             }
             break;
         }
