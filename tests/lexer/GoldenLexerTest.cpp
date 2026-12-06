@@ -210,7 +210,7 @@ TEST(GoldenLexerTest, TokenizeStdlibQueue) {
 }
 
 TEST(GoldenLexerTest, TokenizeObservabilityDevopsExample) {
-    assertFileTokenizesWithoutErrors("examples/observability_devops.sp");
+    assertFileTokenizesWithoutErrors("tests/fixtures/observability_devops.sp");
 }
 
 TEST(GoldenLexerTest, TokenizeStdlibTestHttp) {
@@ -222,7 +222,7 @@ TEST(GoldenLexerTest, TokenizeStdlibTest) {
 }
 
 TEST(GoldenLexerTest, TokenizeEnterpriseShowcase) {
-    assertFileTokenizesWithoutErrors("examples/sp3_enterprise_showcase.sp");
+    assertFileTokenizesWithoutErrors("tests/fixtures/sp3_enterprise_showcase.sp");
 }
 
 } // namespace sp::lexer::test

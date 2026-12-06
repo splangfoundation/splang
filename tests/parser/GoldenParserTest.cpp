@@ -205,7 +205,7 @@ TEST(GoldenParserTest, ParseStdlibQueue) {
 }
 
 TEST(GoldenParserTest, ParseObservabilityDevopsExample) {
-    assertFileParsesCleanly("examples/observability_devops.sp");
+    assertFileParsesCleanly("tests/fixtures/observability_devops.sp");
 }
 
 TEST(GoldenParserTest, ParseStdlibTestHttp) {
@@ -217,7 +217,7 @@ TEST(GoldenParserTest, ParseStdlibTest) {
 }
 
 TEST(GoldenParserTest, ParseEnterpriseShowcase) {
-    assertFileParsesCleanly("examples/sp3_enterprise_showcase.sp");
+    assertFileParsesCleanly("tests/fixtures/sp3_enterprise_showcase.sp");
 }
 
 } // namespace sp::parser::test
