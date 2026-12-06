@@ -7008,12 +7008,14 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                             auto baseType = m_sema.getTypeContext().findUserType(m_currentClass->baseClass);
                             std::vector<IRTypePtr> paramTypes = asyncSpawnParamTypes(
                                 target->getFunctionType()->getParamTypes(), baseType);
+                            std::vector<sema::TypePtr> semaArgTypes = asyncSpawnSemaParamTypes(
+                                target->getFunctionType()->getParamTypes(), baseType);
                             IRValuePtr task = emitAsyncSpawnSM(
-                                std::make_shared<FunctionAddress>(mangledName), loweredArgs, paramTypes);
+                                std::make_shared<FunctionAddress>(mangledName), loweredArgs, paramTypes, semaArgTypes);
                             if (!task) {
                                 reportUnsupported(node.getLocation(), "call to async method",
                                                   "an argument of this 'async' method cannot be passed through a Task "
-                                                  "(only int, bool, string and double arguments are supported)");
+                                                  "(only int, bool, string, double and tagged-union (Result/Option) arguments are supported)");
                                 m_lastExprValue = nullptr;
                                 m_lastExprType = nullptr;
                                 return;
@@ -10050,11 +10052,13 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 auto thisType = m_sema.getTypeContext().findUserType(className);
                 std::vector<IRTypePtr> paramTypes = asyncSpawnParamTypes(
                     target->getFunctionType()->getParamTypes(), thisType);
-                IRValuePtr task = emitAsyncSpawnSM(loadFnPtr, loweredArgs, paramTypes);
+                std::vector<sema::TypePtr> semaArgTypes = asyncSpawnSemaParamTypes(
+                    target->getFunctionType()->getParamTypes(), thisType);
+                IRValuePtr task = emitAsyncSpawnSM(loadFnPtr, loweredArgs, paramTypes, semaArgTypes);
                 if (!task) {
                     reportUnsupported(node.getLocation(), "call to async method",
                                       "an argument of this 'async' method cannot be passed through a Task "
-                                      "(only int, bool, string and double arguments are supported)");
+                                      "(only int, bool, string, double and tagged-union (Result/Option) arguments are supported)");
                     m_lastExprValue = nullptr;
                     m_lastExprType = nullptr;
                     return;
@@ -10148,12 +10152,14 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 }
                 std::vector<IRTypePtr> paramTypes = asyncSpawnParamTypes(
                     target->getFunctionType()->getParamTypes(), thisType);
+                std::vector<sema::TypePtr> semaArgTypes = asyncSpawnSemaParamTypes(
+                    target->getFunctionType()->getParamTypes(), thisType);
                 IRValuePtr task = emitAsyncSpawnSM(
-                    std::make_shared<FunctionAddress>(mangledName), loweredArgs, paramTypes);
+                    std::make_shared<FunctionAddress>(mangledName), loweredArgs, paramTypes, semaArgTypes);
                 if (!task) {
                     reportUnsupported(node.getLocation(), "call to async method",
                                       "an argument of this 'async' method cannot be passed through a Task "
-                                      "(only int, bool, string and double arguments are supported)");
+                                      "(only int, bool, string, double and tagged-union (Result/Option) arguments are supported)");
                     m_lastExprValue = nullptr;
                     m_lastExprType = nullptr;
                     return;
@@ -10347,11 +10353,13 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 if (m_currentClass) thisType = m_sema.getTypeContext().findUserType(m_currentClass->name);
                 std::vector<IRTypePtr> paramTypes = asyncSpawnParamTypes(
                     enclosingTarget->getFunctionType()->getParamTypes(), thisType);
-                IRValuePtr task = emitAsyncSpawnSM(loadFnPtr, loweredArgs, paramTypes);
+                std::vector<sema::TypePtr> semaArgTypes = asyncSpawnSemaParamTypes(
+                    enclosingTarget->getFunctionType()->getParamTypes(), thisType);
+                IRValuePtr task = emitAsyncSpawnSM(loadFnPtr, loweredArgs, paramTypes, semaArgTypes);
                 if (!task) {
                     reportUnsupported(node.getLocation(), "call to async method",
                                       "an argument of this 'async' method cannot be passed through a Task "
-                                      "(only int, bool, string and double arguments are supported)");
+                                      "(only int, bool, string, double and tagged-union (Result/Option) arguments are supported)");
                     m_lastExprValue = nullptr;
                     m_lastExprType = nullptr;
                     return;
@@ -11299,12 +11307,14 @@ void IRBuilder::visit(const ast::CallExpr& node) {
         // (task, ctx)); a free fn has no `this`.
         std::vector<IRTypePtr> paramTypes = asyncSpawnParamTypes(
             target->getFunctionType()->getParamTypes(), nullptr);
+        std::vector<sema::TypePtr> semaArgTypes = asyncSpawnSemaParamTypes(
+            target->getFunctionType()->getParamTypes(), nullptr);
         IRValuePtr task = emitAsyncSpawnSM(
-            std::make_shared<FunctionAddress>(calleeName), loweredArgs, paramTypes);
+            std::make_shared<FunctionAddress>(calleeName), loweredArgs, paramTypes, semaArgTypes);
         if (!task) {
             reportUnsupported(node.getLocation(), "call to async function",
                               "an argument of this 'async fn' cannot be passed through a Task "
-                              "(only int, bool, string and double arguments are supported)");
+                              "(only int, bool, string, double and tagged-union (Result/Option) arguments are supported)");
             m_lastExprValue = nullptr;
             m_lastExprType = nullptr;
             return;
@@ -12972,11 +12982,13 @@ IRValuePtr IRBuilder::emitAsyncScheduler() {
 
 IRValuePtr IRBuilder::emitAsyncSpawnSM(IRValuePtr thunk,
                                         const std::vector<IRValuePtr>& argValues,
-                                        const std::vector<IRTypePtr>& argTypes) {
+                                        const std::vector<IRTypePtr>& argTypes,
+                                        const std::vector<sema::TypePtr>& argSemaTypes) {
     // Validate first: no IR is emitted when an argument cannot be carried.
     if (!thunk || !thunk->getType()->isPointer()) return nullptr;
     if (argValues.size() != argTypes.size()) return nullptr;
     std::vector<IRTypePtr> storageTypes;
+    std::vector<bool> isTaggedUnionStruct(argTypes.size(), false);
     for (size_t i = 0; i < argTypes.size(); ++i) {
         if (!argValues[i] || !argTypes[i]) return nullptr;
         if (argTypes[i]->isInteger()) storageTypes.push_back(IRType::getInt64());
@@ -12986,7 +12998,15 @@ IRValuePtr IRBuilder::emitAsyncSpawnSM(IRValuePtr thunk,
         // was wrongly rejected here (and silently skipped in the body
         // prologue, see asyncSMEnd). Both widen to double storage.
         else if (argTypes[i]->isFloatingPoint()) storageTypes.push_back(IRType::getDouble());
-        else return nullptr; // struct (by value) cannot be carried in an 8-byte ctx slot
+        else if (argTypes[i]->isStruct() && i < argSemaTypes.size() && argSemaTypes[i] &&
+                 argSemaTypes[i]->isEnum()) {
+            const auto* en = dynamic_cast<const sema::EnumType*>(argSemaTypes[i].get());
+            if (!en || !en->isTaggedUnion()) return nullptr;
+            isTaggedUnionStruct[i] = true;
+            storageTypes.push_back(IRType::getPointer());
+        } else {
+            return nullptr; // plain struct (by value) cannot be carried in an 8-byte ctx slot
+        }
     }
 
     auto sched = emitAsyncScheduler();
@@ -13017,30 +13037,41 @@ IRValuePtr IRBuilder::emitAsyncSpawnSM(IRValuePtr thunk,
         m_currentBlock->addInstruction(std::make_shared<StoreInst>(value, gep));
     };
     for (size_t i = 0; i < argValues.size(); ++i) {
-        IRValuePtr stored = emitCastIfNeeded(argValues[i], storageTypes[i]);
-        storeSlot(i, stored);
+        if (isTaggedUnionStruct[i]) {
+            IRValuePtr rawArg = argValues[i];
+            IRValuePtr structVal = rawArg;
+            if (structVal->getType()->isPointer()) {
+                auto loadInst = std::make_shared<LoadInst>(
+                    argTypes[i], structVal, m_currentFunction->nextTempName("async_tu_arg"));
+                m_currentBlock->addInstruction(loadInst);
+                structVal = loadInst;
+            }
+            const auto& semaTy = argSemaTypes[i];
+            bool wasTemp = adoptTempValue(rawArg);
+            if (!wasTemp && taggedUnionHasOwnedPayload(semaTy)) {
+                emitRetainTaggedUnionPayload(structVal, semaTy);
+            }
+            int64_t boxSize = asyncStructSizeBytes(argTypes[i]);
+            if (boxSize < 16) boxSize = 16;
+            auto box = std::make_shared<CallInst>(
+                IRType::getPointer(), "sp_rt_alloc",
+                std::vector<IRValuePtr>{std::make_shared<ConstantInt>(IRType::getInt64(), boxSize)},
+                m_currentFunction->nextTempName("async_arg_box"));
+            m_currentBlock->addInstruction(box);
+            m_currentBlock->addInstruction(std::make_shared<StoreInst>(structVal, box));
+            storeSlot(i, box);
+        } else {
+            IRValuePtr stored = emitCastIfNeeded(argValues[i], storageTypes[i]);
+            storeSlot(i, stored);
+        }
     }
 
     m_currentBlock->addInstruction(std::make_shared<CallInst>(
         IRType::getVoid(), "sp_rt_async_spawn_sm",
         std::vector<IRValuePtr>{sched, taskCall, thunk, allocCall}));
-    // Phase 8 slice D: adopt any pending temporary passed as an
-    // argument. The spawn stores the raw pointer into the task ctx
-    // with no retain, and the async body borrows it (its parameters
-    // are never dropped by the body), so the caller's +1 share is
-    // the only one keeping the object alive until the body finishes.
-    // Releasing it at the spawning statement's pop would free the
-    // object before the body runs — a latent use-after-free that
-    // Phase 7-C introduced in sync callers too (proof
-    // p_async_arg_sync.sp: baseline "body live 0", the object
-    // already freed when the body ran, "body n 42" only by luck of
-    // unreused heap memory). The share is transferred to the task
-    // and leaks, exactly as it did while recording was off in async
-    // functions. Scalar / string / Task arguments are never
-    // temporaries, so the adopt is a no-op for them. The `this`
-    // receiver of a method call is loweredArgs[0] and is adopted
-    // the same way when it is a temporary.
-    for (const auto& arg : argValues) adoptTempValue(arg);
+    for (size_t i = 0; i < argValues.size(); ++i) {
+        if (!isTaggedUnionStruct[i]) adoptTempValue(argValues[i]);
+    }
     return taskCall;
 }
 
@@ -13151,12 +13182,24 @@ void IRBuilder::emitMainExitPump() {
 
 std::vector<IRTypePtr> IRBuilder::asyncSpawnParamTypes(
     const std::vector<sema::TypePtr>& semaParamTypes,
-    const sema::TypePtr& thisType) const {
+    const sema::TypePtr& thisType) {
     std::vector<IRTypePtr> out;
     if (thisType) out.push_back(IRType::getPointer()); // `this`
     for (const auto& t : semaParamTypes) {
-        if (!t) { out.push_back(nullptr); continue; }
-        out.push_back(mapType(t.get()));
+        auto resolved = resolveWithActiveTypeArgs(t);
+        if (!resolved) { out.push_back(nullptr); continue; }
+        out.push_back(mapType(resolved.get()));
+    }
+    return out;
+}
+
+std::vector<sema::TypePtr> IRBuilder::asyncSpawnSemaParamTypes(
+    const std::vector<sema::TypePtr>& semaParamTypes,
+    const sema::TypePtr& thisType) {
+    std::vector<sema::TypePtr> out;
+    if (thisType) out.push_back(thisType);
+    for (const auto& t : semaParamTypes) {
+        out.push_back(resolveWithActiveTypeArgs(t));
     }
     return out;
 }
@@ -13757,6 +13800,7 @@ int64_t IRBuilder::asyncPrepareBody(ast::FunctionDecl& decl, const std::string& 
     if (thisType) {
         m_asyncSM->paramNames.push_back("this");
         m_asyncSM->paramIRTypes.push_back(IRType::getPointer());
+        m_asyncSM->paramSemaTypes.push_back(thisType);
     }
     for (size_t i = 0; i < semaParamTypes.size(); ++i) {
         const auto& t = semaParamTypes[i];
@@ -13769,11 +13813,17 @@ int64_t IRBuilder::asyncPrepareBody(ast::FunctionDecl& decl, const std::string& 
         }
         m_asyncSM->paramNames.push_back(decl.getParams()[i].getName());
         m_asyncSM->paramIRTypes.push_back(mapType(t.get()));
+        m_asyncSM->paramSemaTypes.push_back(t);
     }
+    int64_t nextParamSlot = AsyncSM::kFirstParamSlot;
     for (size_t i = 0; i < m_asyncSM->paramNames.size(); ++i) {
-        m_asyncSM->paramSlots[static_cast<int>(i)] = AsyncSM::kFirstParamSlot + static_cast<int64_t>(i);
+        m_asyncSM->paramSlots[static_cast<int>(i)] = nextParamSlot;
+        int64_t slots = (i < m_asyncSM->paramSemaTypes.size() && m_asyncSM->paramSemaTypes[i])
+            ? asyncSlotCountForType(m_asyncSM->paramSemaTypes[i])
+            : 1;
+        nextParamSlot += slots;
     }
-    m_asyncSM->nextSlot = AsyncSM::kFirstParamSlot + static_cast<int64_t>(m_asyncSM->paramNames.size());
+    m_asyncSM->nextSlot = nextParamSlot;
     // Scan the body: assign local slots + hoist extra awaits.
     int64_t count = asyncScanBlock(*decl.getBodyPtr());
     if (count < 0) {
@@ -13805,6 +13855,11 @@ void IRBuilder::asyncSMBegin(const std::string& compiledName, IRFunction* bodyFn
         int64_t slot = sm.paramSlots[static_cast<int>(i)];
         auto gep = asyncFrameSlotGEP(slot);
         declareVariable(sm.paramNames[i], gep, sm.paramIRTypes[i]);
+        if (i < sm.paramSemaTypes.size() && sm.paramSemaTypes[i] &&
+            taggedUnionHasOwnedPayload(sm.paramSemaTypes[i]) && !m_taggedUnionScopes.empty()) {
+            m_taggedUnionScopes.back().push_back(
+                {sm.paramNames[i], gep, tuStructBaseName(sm.paramSemaTypes[i]->toString())});
+        }
     }
 }
 
@@ -13917,6 +13972,25 @@ void IRBuilder::asyncSMEnd() {
     // the declared param type: i64 -> i32/i1, double -> double, ...).
     for (size_t i = 0; i < sm.paramNames.size(); ++i) {
         IRTypePtr paramTy = sm.paramIRTypes[i];
+        if (paramTy->isStruct()) {
+            auto gep = std::make_shared<GetElementPtrInst>(
+                IRType::getInt8(), ctxParam,
+                std::vector<IRValuePtr>{std::make_shared<ConstantInt>(
+                    IRType::getInt64(), static_cast<int64_t>(i * 8))},
+                m_currentFunction->nextTempName("ctx_slot"));
+            m_currentBlock->addInstruction(gep);
+            auto boxPtr = std::make_shared<LoadInst>(
+                IRType::getPointer(), gep, m_currentFunction->nextTempName("ctx_arg_box"));
+            m_currentBlock->addInstruction(boxPtr);
+            auto loadedStruct = std::make_shared<LoadInst>(
+                paramTy, boxPtr, m_currentFunction->nextTempName("ctx_tu_arg"));
+            m_currentBlock->addInstruction(loadedStruct);
+            int64_t slot = sm.paramSlots[static_cast<int>(i)];
+            m_currentBlock->addInstruction(std::make_shared<StoreInst>(loadedStruct, bodySlotGEP(slot)));
+            m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                IRType::getVoid(), "sp_rt_free", std::vector<IRValuePtr>{boxPtr}));
+            continue;
+        }
         IRTypePtr storageTy;
         if (paramTy->isInteger()) storageTy = IRType::getInt64();
         else if (paramTy->isPointer()) storageTy = IRType::getPointer();
@@ -13924,7 +13998,7 @@ void IRBuilder::asyncSMEnd() {
         // emitAsyncSpawnSM) — isFloat() alone would silently skip a
         // `double` param, leaving its frame slot uninitialized.
         else if (paramTy->isFloatingPoint()) storageTy = IRType::getDouble();
-        else continue; // cannot happen: asyncPrepareBody rejected struct params
+        else continue; // cannot happen: asyncPrepareBody rejected plain struct params
         auto gep = std::make_shared<GetElementPtrInst>(
             IRType::getInt8(), ctxParam,
             std::vector<IRValuePtr>{std::make_shared<ConstantInt>(

@@ -246,7 +246,8 @@ private:
     // body completes it in its finish block.
     IRValuePtr emitAsyncSpawnSM(IRValuePtr thunk,
                                 const std::vector<IRValuePtr>& argValues,
-                                const std::vector<IRTypePtr>& argTypes);
+                                const std::vector<IRTypePtr>& argTypes,
+                                const std::vector<sema::TypePtr>& argSemaTypes = {});
     // Await `task` (a Task handle) on `sched` and return its payload
     // value (nullptr for void). Does NOT destroy the task. The pump
     // path, kept as the fallback when no state machine is active (all
@@ -266,7 +267,10 @@ private:
     // `thisType` is the sema type of `this` for method calls.
     std::vector<IRTypePtr> asyncSpawnParamTypes(
         const std::vector<sema::TypePtr>& semaParamTypes,
-        const sema::TypePtr& thisType = nullptr) const;
+        const sema::TypePtr& thisType = nullptr);
+    std::vector<sema::TypePtr> asyncSpawnSemaParamTypes(
+        const std::vector<sema::TypePtr>& semaParamTypes,
+        const sema::TypePtr& thisType = nullptr);
     // Drain timers/queued tasks at the end of main (ignores sockets):
     // fire-and-forget async tasks finish before the process exits.
     void emitMainExitPump();
@@ -788,6 +792,7 @@ private:
         // IR types (for the body prologue's ctx loads), parallel.
         std::vector<std::string> paramNames;
         std::vector<IRTypePtr> paramIRTypes;
+        std::vector<sema::TypePtr> paramSemaTypes;
         // Slots keyed by AST node: params by their FunctionDecl param
         // index, locals by VarDeclStmt / ForStmt / ForInStmt node.
         std::unordered_map<const void*, int64_t> nodeSlots;
