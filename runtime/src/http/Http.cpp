@@ -1672,10 +1672,10 @@ void HttpServer::handleClient(std::unique_ptr<net::TcpSocket> client) {
     while (m_running.load() && conn && conn->isValid()) {
         int ready = conn->waitReadable(15);
         if (ready == 0) {
-            if (buffer.empty()) {
+            if (requestCount > 0 && buffer.empty()) {
                 std::lock_guard<std::mutex> lock(m_queueMtx);
                 if (!m_connectionQueue.empty()) {
-                    break; // Yield worker slot to queued client instead of starving on idle keep-alive
+                    break; // Yield idle keep-alive slot to queued client
                 }
             }
             idleElapsedMs += 15;
