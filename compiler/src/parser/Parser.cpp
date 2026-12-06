@@ -1764,6 +1764,31 @@ std::string Parser::parseType() {
         return "ptr<" + parseType() + ">";
     }
 
+    if (match(lexer::TokenType::KeywordFn)) {
+        consume(lexer::TokenType::OpenParen, "Expected '(' after 'fn' in function type");
+        std::string fnType = "fn(";
+        if (!check(lexer::TokenType::CloseParen)) {
+            bool first = true;
+            do {
+                if (!first) fnType += ", ";
+                first = false;
+                fnType += parseType();
+            } while (match(lexer::TokenType::Comma));
+        }
+        consume(lexer::TokenType::CloseParen, "Expected ')' after function type parameters");
+        fnType += ")";
+        if (match(lexer::TokenType::Arrow)) {
+            fnType += " -> ";
+            fnType += parseType();
+        } else {
+            fnType += " -> void";
+        }
+        if (match(lexer::TokenType::Question)) {
+            fnType += "?";
+        }
+        return fnType;
+    }
+
     std::string type;
     if (isTypeKeyword(peek().type)) {
         type = advance().lexeme;
@@ -1844,6 +1869,8 @@ std::vector<ast::Parameter> Parser::parseParameters(bool* isVariadic) {
                 type = parseType();
             } else {
                 bool couldBeType = isTypeKeyword(peek().type) ||
+                                   check(lexer::TokenType::KeywordFn) ||
+                                   check(lexer::TokenType::Star) ||
                                    (check(lexer::TokenType::Identifier) &&
                                     (checkNext(lexer::TokenType::Identifier) ||
                                      checkNext(lexer::TokenType::Question) ||

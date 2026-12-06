@@ -811,10 +811,10 @@ std::vector<std::string> TypeContext::splitTypeArgs(const std::string& inner) {
     std::string current;
     int depth = 0;
     for (char c : inner) {
-        if (c == '<') {
+        if (c == '<' || c == '(') {
             depth++;
             current += c;
-        } else if (c == '>') {
+        } else if (c == '>' || c == ')') {
             depth--;
             current += c;
         } else if (c == ',' && depth == 0) {
@@ -1021,6 +1021,45 @@ TypePtr TypeContext::resolveType(const std::string& rawTypeStr) {
     if (s.front() == '*' && s.size() > 1) {
         auto elem = resolveType(s.substr(1));
         return getPointerType(elem);
+    }
+
+    // Check function type: fn(T1, T2) -> R (must precede trailing '?' check for fn() -> T?)
+    if (s.rfind("fn(", 0) == 0) {
+        int parenDepth = 0;
+        size_t closeParen = std::string::npos;
+        for (size_t i = 2; i < s.size(); ++i) {
+            if (s[i] == '(') parenDepth++;
+            else if (s[i] == ')') {
+                parenDepth--;
+                if (parenDepth == 0) {
+                    closeParen = i;
+                    break;
+                }
+            }
+        }
+        if (closeParen != std::string::npos) {
+            std::string paramsStr = s.substr(3, closeParen - 3);
+            std::vector<TypePtr> paramTypes;
+            for (const auto& pStr : splitTypeArgs(paramsStr)) {
+                auto pt = resolveType(pStr);
+                if (!pt) return nullptr;
+                paramTypes.push_back(std::move(pt));
+            }
+            TypePtr retType = m_voidType;
+            std::string rest = s.substr(closeParen + 1);
+            size_t rf = rest.find_first_not_of(" \t\n\r");
+            if (rf != std::string::npos) {
+                rest = rest.substr(rf);
+                if (rest.rfind("->", 0) == 0) {
+                    auto rt = resolveType(rest.substr(2));
+                    if (!rt) return nullptr;
+                    retType = rt;
+                } else {
+                    return nullptr;
+                }
+            }
+            return getFunctionType(std::move(paramTypes), std::move(retType));
+        }
     }
 
     // Check nullable suffix '?'
