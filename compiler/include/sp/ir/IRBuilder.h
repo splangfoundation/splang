@@ -571,7 +571,7 @@ private:
     // at +1 (or null when the target is dead); the +1 is recorded as
     // a pending temp (see recordTempOwnedValue).
     IRValuePtr emitWeakCreate(IRValuePtr strongVal);
-    IRValuePtr emitWeakUpgrade(IRValuePtr weakSlotVal);
+    IRValuePtr emitWeakUpgrade(IRValuePtr weakSlotVal, bool recordTemp = true);
     // Phase 8 slice D: async temp scopes. At a suspend point the
     // state machine carries the pending temporaries across in the
     // heap frame (see IRBuilder.cpp §0.3): asyncSpillTempScopes

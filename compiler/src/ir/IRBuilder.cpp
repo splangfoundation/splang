@@ -209,11 +209,11 @@ void IRBuilder::emitClassDestructors() {
 
     for (const auto& [layoutName, layout] : m_vtableBuilder->getAllLayouts()) {
         if (classByMangled.find(layoutName) == classByMangled.end()) continue;
-        std::vector<const codegen::FieldLayoutInfo*> releasable;
+        std::vector<std::pair<const codegen::FieldLayoutInfo*, bool>> releasable;
         for (const auto& field : layout.fields) {
             if (!field.irType || !field.irType->isPointer()) continue;
-            if (weakFields.count(field.className + "::" + field.name)) continue;
-            releasable.push_back(&field);
+            bool isWeak = field.isWeak || (weakFields.count(field.className + "::" + field.name) > 0);
+            releasable.emplace_back(&field, isWeak);
         }
         if (releasable.empty()) continue;
         std::string dtorName = layoutName + "_destructor";
@@ -225,7 +225,7 @@ void IRBuilder::emitClassDestructors() {
         m_currentClass = &layout;
         auto entryBB = func->createBasicBlock("entry");
         setInsertPoint(entryBB);
-        for (const auto* field : releasable) {
+        for (const auto& [field, isWeak] : releasable) {
             auto gep = std::make_shared<GetElementPtrInst>(
                 layout.structType, params[0],
                 std::vector<IRValuePtr>{
@@ -236,8 +236,9 @@ void IRBuilder::emitClassDestructors() {
             auto load = std::make_shared<LoadInst>(IRType::getPointer(), gep,
                 m_currentFunction->nextTempName("dtor_val_" + field->name));
             m_currentBlock->addInstruction(load);
+            const char* relFn = isWeak ? "sp_rt_weak_release" : "sp_rt_release";
             m_currentBlock->addInstruction(std::make_shared<CallInst>(
-                IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{load}));
+                IRType::getVoid(), relFn, std::vector<IRValuePtr>{load}));
         }
         m_currentBlock->addInstruction(std::make_shared<ReturnInst>());
     }
@@ -776,6 +777,10 @@ void IRBuilder::emitAllFunctionDrops() {
 // leaks its share, as today — the safe direction).
 bool IRBuilder::isOwnedValueType(const sema::TypePtr& t) const {
     if (!t) return false;
+    if (t->isNullable()) {
+        const auto* nullT = static_cast<const sema::NullableType*>(t.get());
+        return nullT && isOwnedValueType(nullT->getUnderlyingType());
+    }
     return t->isReferenceType() || t->isArray() || t->isMap() || t->isFunction();
 }
 
@@ -1440,6 +1445,16 @@ bool IRBuilder::isFreshPlusOneExpr(const ast::ExpressionNode& expr) {
     // Phase 8 slice C: a weak load produces a fresh +1 share via
     // sp_rt_weak_upgrade (see isWeakLoadExpr).
     if (isWeakLoadExpr(expr)) return true;
+    if (dynamic_cast<const ast::TernaryExpr*>(&expr)) {
+        auto t = m_sema.getNodeType(&expr);
+        if (t && isOwnedValueType(t)) return true;
+    }
+    if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(&expr)) {
+        if (bin->getOp() == lexer::TokenType::QuestionQuestion) {
+            auto t = m_sema.getNodeType(&expr);
+            if (t && isOwnedValueType(t)) return true;
+        }
+    }
     return false;
 }
 
@@ -1466,7 +1481,7 @@ IRValuePtr IRBuilder::emitWeakCreate(IRValuePtr strongVal) {
 // it and the statement scope pop releases it otherwise; without
 // the recording, every weak read would leak one strong share and
 // the target could never die (see the slice doc §0.3).
-IRValuePtr IRBuilder::emitWeakUpgrade(IRValuePtr weakSlotVal) {
+IRValuePtr IRBuilder::emitWeakUpgrade(IRValuePtr weakSlotVal, bool recordTemp) {
     if (!weakSlotVal || !m_currentBlock) return weakSlotVal;
     auto upgradeCall = std::make_shared<CallInst>(
         IRType::getPointer(),
@@ -1474,7 +1489,9 @@ IRValuePtr IRBuilder::emitWeakUpgrade(IRValuePtr weakSlotVal) {
         std::vector<IRValuePtr>{weakSlotVal},
         m_currentFunction->nextTempName("weak_up"));
     m_currentBlock->addInstruction(upgradeCall);
-    recordTempOwnedValue(upgradeCall);
+    if (recordTemp) {
+        recordTempOwnedValue(upgradeCall);
+    }
     return upgradeCall;
 }
 
@@ -3021,8 +3038,14 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
                 isRefCounted = true;
             }
         }
+        if (!isRefCounted) {
+            auto declType = resolveWithActiveTypeArgs(m_sema.getVarDeclType(&node));
+            if (declType && isOwnedValueType(declType)) {
+                isRefCounted = true;
+            }
+        }
         if (!isRefCounted && node.hasInitializer()) {
-            auto semaType = m_sema.getNodeType(node.getInitializer());
+            auto semaType = resolveWithActiveTypeArgs(m_sema.getNodeType(node.getInitializer()));
             // Phase 37 slice B: widened from isReferenceType() to the
             // owned predicate — a Map/Array variable must be
             // registered for scope-drop (or the container leaks) and
@@ -3063,7 +3086,8 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
             // below does not release it (no-op unless it is +1).
             if (initVal) {
                 adoptTempValue(initVal);
-                if (!isFreshPlusOneExpr(*node.getInitializer())) {
+                bool isNullInit = (std::dynamic_pointer_cast<ConstantNull>(initVal) != nullptr);
+                if (!isNullInit && !isFreshPlusOneExpr(*node.getInitializer())) {
                     auto retainCall = std::make_shared<CallInst>(
                         IRType::getVoid(),
                         "sp_rt_retain",
@@ -6170,11 +6194,13 @@ void IRBuilder::visit(const ast::AssignExpr& node) {
 
     bool isRefAssignment = false;
     if (valType && valType->isPointer()) {
-        auto semaType = m_sema.getNodeType(&node.getValue());
+        auto semaType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node.getValue()));
+        auto targetSemaType = resolveExprSemaType(&node.getTarget());
         // Phase 37 slice B: widened from isReferenceType() to the
         // owned predicate — `m = otherMap` must retain the new value
         // and release the old one, exactly like a class reassignment.
-        if (semaType && isOwnedValueType(semaType)) {
+        if ((semaType && isOwnedValueType(semaType)) ||
+            (targetSemaType && isOwnedValueType(targetSemaType))) {
             isRefAssignment = true;
         } else if (dynamic_cast<const ast::NewExpr*>(&node.getValue())) {
             isRefAssignment = true;
@@ -6209,7 +6235,8 @@ void IRBuilder::visit(const ast::AssignExpr& node) {
         if (node.getOp() == lexer::TokenType::Equal) {
             adoptTempValue(rhsVal);
         }
-        if (!isFreshPlusOneExpr(node.getValue())) {
+        bool isNullRhs = (std::dynamic_pointer_cast<ConstantNull>(rhsVal) != nullptr);
+        if (!isNullRhs && !isFreshPlusOneExpr(node.getValue())) {
             auto retainCall = std::make_shared<CallInst>(
                 IRType::getVoid(),
                 "sp_rt_retain",
@@ -6399,24 +6426,34 @@ void IRBuilder::visit(const ast::BinaryExpr& node) {
 
         auto resAlloca = std::make_shared<AllocaInst>(resType, m_currentFunction->nextTempName("coalesce_res"));
         m_currentFunction->getEntryBlock()->addInstruction(resAlloca);
+        bool isOwnedCoalesce = (resType->isPointer() && semaNodeType && isOwnedValueType(semaNodeType));
         // The LHS is the default result; the RHS overwrites it only
         // when the LHS is null.
         auto lhsCast = emitCastIfNeeded(lhs, resType);
+        if (isOwnedCoalesce) {
+            bool lhsWasTemp = adoptTempValue(lhs);
+            if (!lhsWasTemp && !isFreshPlusOneExpr(node.getLeft()) &&
+                std::dynamic_pointer_cast<ConstantNull>(lhsCast) == nullptr) {
+                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{lhsCast}));
+            }
+        }
         m_currentBlock->addInstruction(std::make_shared<StoreInst>(lhsCast, resAlloca));
         m_currentBlock->addInstruction(std::make_shared<CondBranchInst>(isNull, rhsBB->getName(), mergeBB->getName()));
 
         setInsertPoint(rhsBB);
-        // Phase 8 slice D: same branch-scope rule as the && / || RHS
-        // (see above) — the RHS block pops its own scope before its
-        // branch to the merge. The RHS result is adopted first: it is
-        // stored into the result slot and read after the merge, so
-        // when it is itself a temporary it must survive the branch
-        // (it leaks, as before — a release in the merge block would
-        // reference a value that does not dominate it).
         pushTempBranchScope();
         node.getRight().accept(*this);
         IRValuePtr rhs = m_lastExprValue;
-        adoptTempValue(rhs);
+        bool rhsWasTemp = adoptTempValue(rhs);
+        if (isOwnedCoalesce && rhs) {
+            rhs = emitCastIfNeeded(rhs, resType);
+            if (!rhsWasTemp && !isFreshPlusOneExpr(node.getRight()) &&
+                std::dynamic_pointer_cast<ConstantNull>(rhs) == nullptr) {
+                rhsBB->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{rhs}));
+            }
+        }
         popTempBranchScope();
         if (rhs) {
             rhs = emitCastIfNeeded(rhs, resType);
@@ -6429,6 +6466,9 @@ void IRBuilder::visit(const ast::BinaryExpr& node) {
         setInsertPoint(mergeBB);
         auto coalesceVal = std::make_shared<LoadInst>(resType, resAlloca, m_currentFunction->nextTempName("coalesce_val"));
         mergeBB->addInstruction(coalesceVal);
+        if (isOwnedCoalesce) {
+            recordTempOwnedValue(coalesceVal);
+        }
 
         m_lastExprValue = coalesceVal;
         m_lastExprType = resType;
@@ -11208,18 +11248,23 @@ void IRBuilder::visit(const ast::TernaryExpr& node) {
 
     m_currentBlock->addInstruction(std::make_shared<CondBranchInst>(condVal, thenBB->getName(), elseBB->getName()));
 
-    // Then — Phase 8 slice D: both arms run in branch blocks that do
-    // not dominate the merge block, so each arm has its own branch
-    // scope, popped in the arm block before its branch to the merge.
-    // The arm result is adopted first (it is stored into the result
-    // slot and read after the merge, so a temporary result must
-    // survive the arm — it leaks, as before).
+    auto semaNodeType = m_sema.getNodeType(&node);
+    // Then — Phase 8 slice D + v4.1.1 Phase 3: both arms normalize an
+    // owned pointer result to +1 before storing into resAlloca so the
+    // merge value dominates and can be cleanly recorded/adopted or
+    // released with zero leaks.
     pushTempBranchScope();
     setInsertPoint(thenBB);
     node.getThenExpr().accept(*this);
     IRValuePtr thenVal = m_lastExprValue;
     IRTypePtr resType = m_lastExprType ? m_lastExprType : IRType::getInt32();
-    adoptTempValue(thenVal);
+    bool isOwnedTernary = (resType && resType->isPointer() && semaNodeType && isOwnedValueType(semaNodeType));
+    bool thenWasTemp = adoptTempValue(thenVal);
+    if (isOwnedTernary && thenVal && !thenWasTemp && !isFreshPlusOneExpr(node.getThenExpr()) &&
+        std::dynamic_pointer_cast<ConstantNull>(thenVal) == nullptr) {
+        m_currentBlock->addInstruction(std::make_shared<CallInst>(
+            IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{thenVal}));
+    }
     popTempBranchScope();
     m_currentBlock->addInstruction(std::make_shared<BranchInst>(mergeBB->getName()));
 
@@ -11228,7 +11273,12 @@ void IRBuilder::visit(const ast::TernaryExpr& node) {
     setInsertPoint(elseBB);
     node.getElseExpr().accept(*this);
     IRValuePtr elseVal = m_lastExprValue;
-    adoptTempValue(elseVal);
+    bool elseWasTemp = adoptTempValue(elseVal);
+    if (isOwnedTernary && elseVal && !elseWasTemp && !isFreshPlusOneExpr(node.getElseExpr()) &&
+        std::dynamic_pointer_cast<ConstantNull>(elseVal) == nullptr) {
+        m_currentBlock->addInstruction(std::make_shared<CallInst>(
+            IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{elseVal}));
+    }
     popTempBranchScope();
     m_currentBlock->addInstruction(std::make_shared<BranchInst>(mergeBB->getName()));
 
@@ -11236,13 +11286,16 @@ void IRBuilder::visit(const ast::TernaryExpr& node) {
     auto resAlloca = std::make_shared<AllocaInst>(resType, m_currentFunction->nextTempName("tern_res"));
     m_currentFunction->getEntryBlock()->addInstruction(resAlloca);
 
-    // Store in both branches
+    // Store in both branches (insert before each branch's terminator)
     thenBB->addInstruction(std::make_shared<StoreInst>(thenVal, resAlloca));
     elseBB->addInstruction(std::make_shared<StoreInst>(elseVal, resAlloca));
 
     setInsertPoint(mergeBB);
     auto loadInst = std::make_shared<LoadInst>(resType, resAlloca, m_currentFunction->nextTempName("tern_val"));
     mergeBB->addInstruction(loadInst);
+    if (isOwnedTernary) {
+        recordTempOwnedValue(loadInst);
+    }
 
     m_lastExprValue = loadInst;
     m_lastExprType = resType;
@@ -11512,8 +11565,9 @@ void IRBuilder::visit(const ast::MemberExpr& node) {
             // dominates it). The null branch above already yields
             // null with no upgrade.
             IRValuePtr storedVal = loadVal;
-            if (isWeakLoadExpr(node)) {
-                storedVal = emitWeakUpgrade(loadVal);
+            bool isWeakAccess = isWeakLoadExpr(node);
+            if (isWeakAccess) {
+                storedVal = emitWeakUpgrade(loadVal, /*recordTemp=*/false);
             }
             accessBB->addInstruction(std::make_shared<StoreInst>(storedVal, resAlloca));
             accessBB->addInstruction(std::make_shared<BranchInst>(mergeBB->getName()));
@@ -11522,6 +11576,9 @@ void IRBuilder::visit(const ast::MemberExpr& node) {
             auto mergeVal = std::make_shared<LoadInst>(
                 fieldType, resAlloca, m_currentFunction->nextTempName("safenav_val"));
             mergeBB->addInstruction(mergeVal);
+            if (isWeakAccess) {
+                recordTempOwnedValue(mergeVal);
+            }
             m_lastExprValue = mergeVal;
             m_lastExprType = fieldType;
         } else {
