@@ -849,6 +849,17 @@ void* sp_rt_closure_env(void* ptr) {
     return nullptr;
 }
 
+void* sp_rt_ffi_verify_callback(void* ptr) {
+    if (sp_rt_is_closure(ptr)) {
+        auto* cl = static_cast<SPClosureObject*>(ptr);
+        if (cl->env_ptr != nullptr) {
+            sp_rt_panic("Cannot pass a capturing closure as a raw C FFI function pointer callback");
+        }
+        return cl->fn_ptr;
+    }
+    return ptr;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 11: Memory Arena Subsystem (std.mem.Arena)
 // ---------------------------------------------------------------------------

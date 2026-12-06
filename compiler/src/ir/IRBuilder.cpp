@@ -2412,10 +2412,22 @@ void IRBuilder::emitExternCCall(const ast::CallExpr& node, const std::string& ca
     std::vector<IRValuePtr> loweredArgs;
     const auto& params = decl.getParams();
     const auto& args = node.getArgs();
+    auto* targetFuncDecl = m_module->getFunction(calleeName);
+    size_t llvmArgIdx = 0;
     for (size_t i = 0; i < params.size(); ++i) {
         IRValuePtr argVal = nullptr;
         sema::TypePtr argSemaType = nullptr;
         if (i < args.size()) {
+            if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(args[i].get())) {
+                if (!m_sema.getLambdaCaptures(lam).empty()) {
+                    reportUnsupported(args[i]->getLocation(), "call to C function '" + calleeName + "'",
+                                      "capturing lambda cannot be passed as a raw C FFI callback; "
+                                      "use a non-capturing function or lambda instead");
+                    m_lastExprValue = nullptr;
+                    m_lastExprType = nullptr;
+                    return;
+                }
+            }
             args[i]->accept(*this);
             argVal = m_lastExprValue;
             argSemaType = m_sema.getNodeType(args[i].get());
@@ -2431,6 +2443,7 @@ void IRBuilder::emitExternCCall(const ast::CallExpr& node, const std::string& ca
             argSemaType = m_sema.getTypeContext().findUserType(params[i].getType());
         }
         if (argSemaType && argSemaType->isStruct()) {
+            size_t beforeCount = loweredArgs.size();
             if (!emitExternStructArg(argVal, argSemaType, loweredArgs)) {
                 reportUnsupported(node.getLocation(), "call to C function",
                                   "struct '" + argSemaType->toString() +
@@ -2440,9 +2453,27 @@ void IRBuilder::emitExternCCall(const ast::CallExpr& node, const std::string& ca
                 m_lastExprType = nullptr;
                 return;
             }
+            llvmArgIdx += (loweredArgs.size() - beforeCount);
             continue;
         }
+        if (argSemaType && argSemaType->isFunction() && !std::dynamic_pointer_cast<GlobalVariable>(argVal)) {
+            auto verifyCall = std::make_shared<CallInst>(
+                IRType::getPointer(),
+                "sp_rt_ffi_verify_callback",
+                std::vector<IRValuePtr>{argVal},
+                m_currentFunction->nextTempName("ffi_cb")
+            );
+            m_currentBlock->addInstruction(verifyCall);
+            argVal = verifyCall;
+        }
+        if (targetFuncDecl && llvmArgIdx < targetFuncDecl->getParams().size()) {
+            auto expectedType = targetFuncDecl->getParams()[llvmArgIdx]->getType();
+            if (expectedType && !expectedType->isStruct()) {
+                argVal = emitCastIfNeeded(argVal, expectedType);
+            }
+        }
         loweredArgs.push_back(argVal);
+        llvmArgIdx++;
     }
 
     // Return coercion: the declaration returns the coerced type for a

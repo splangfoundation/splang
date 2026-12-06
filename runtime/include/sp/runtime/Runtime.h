@@ -71,6 +71,7 @@ extern "C" {
     // Diagnostics and assertions
     void sp_rt_assert(bool cond, const char* msg);
     void sp_rt_panic(const char* msg);
+    void* sp_rt_ffi_verify_callback(void* ptr);
 
     // Object and dynamic memory management
     void* sp_rt_alloc(uint64_t size);

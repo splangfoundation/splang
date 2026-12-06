@@ -577,6 +577,11 @@ void IRModule::initRuntimeDeclarations() {
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "cl", 0)},
                    true);
 
+    // ptr sp_rt_ffi_verify_callback(ptr fnOrClosure)
+    createFunction("sp_rt_ffi_verify_callback", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "cb", 0)},
+                   true);
+
     // ptr sp_rt_weak_create(ptr)
     createFunction("sp_rt_weak_create", IRType::getPointer(),
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "ptr", 0)},
