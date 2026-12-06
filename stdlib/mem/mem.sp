@@ -9,6 +9,13 @@ extern "C" {
     fn sp_rt_arena_allocated_bytes(int arena) -> int;
     fn sp_rt_mem_allocated_bytes() -> int;
     fn sp_rt_mem_live_objects() -> int;
+    fn sp_rt_mem_live_allocations() -> int;
+    fn sp_rt_mem_total_allocations() -> int;
+    fn sp_rt_mem_total_frees() -> int;
+    fn sp_rt_mem_live_bytes() -> int;
+    fn sp_rt_mem_peak_bytes() -> int;
+    fn sp_rt_mem_arc_retains() -> int;
+    fn sp_rt_mem_arc_releases() -> int;
 }
 
 /**
@@ -58,4 +65,42 @@ public fn totalAllocatedBytes() -> int {
  */
 public fn totalLiveObjects() -> int {
     return sp_rt_mem_live_objects();
+}
+
+/**
+ * Snapshot of runtime heap allocation and ARC reference-counting telemetry.
+ */
+public class MemoryStats {
+    public int liveAllocations;
+    public int totalAllocations;
+    public int totalFrees;
+    public int liveBytes;
+    public int peakBytes;
+    public int arcRetains;
+    public int arcReleases;
+
+    public MemoryStats() {
+        this.liveAllocations = 0;
+        this.totalAllocations = 0;
+        this.totalFrees = 0;
+        this.liveBytes = 0;
+        this.peakBytes = 0;
+        this.arcRetains = 0;
+        this.arcReleases = 0;
+    }
+}
+
+/**
+ * Returns a consistent snapshot of atomic runtime memory and ARC counters.
+ */
+public fn stats() -> MemoryStats {
+    let s = new MemoryStats();
+    s.liveAllocations = sp_rt_mem_live_allocations();
+    s.totalAllocations = sp_rt_mem_total_allocations();
+    s.totalFrees = sp_rt_mem_total_frees();
+    s.liveBytes = sp_rt_mem_live_bytes();
+    s.peakBytes = sp_rt_mem_peak_bytes();
+    s.arcRetains = sp_rt_mem_arc_retains();
+    s.arcReleases = sp_rt_mem_arc_releases();
+    return s;
 }

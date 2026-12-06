@@ -104,6 +104,27 @@ extern "C" {
     uint64_t    sp_rt_mem_active_arc_objects();
     uint64_t    sp_rt_mem_live_objects();
 
+    // Phase 5 (v4.1.1): Atomic Runtime Memory & ARC Telemetry
+    typedef struct SPMemoryStats {
+        uint64_t liveAllocations;
+        uint64_t totalAllocations;
+        uint64_t totalFrees;
+        uint64_t liveBytes;
+        uint64_t peakBytes;
+        uint64_t arcRetains;
+        uint64_t arcReleases;
+    } SPMemoryStats;
+
+    SPMemoryStats sp_rt_memory_stats();
+    void          sp_rt_mem_get_stats(SPMemoryStats* out_stats);
+    uint64_t      sp_rt_mem_live_allocations();
+    uint64_t      sp_rt_mem_total_allocations();
+    uint64_t      sp_rt_mem_total_frees();
+    uint64_t      sp_rt_mem_live_bytes();
+    uint64_t      sp_rt_mem_peak_bytes();
+    uint64_t      sp_rt_mem_arc_retains();
+    uint64_t      sp_rt_mem_arc_releases();
+
     // Native Array primitives
     void* sp_rt_array_alloc(int64_t length, int64_t element_size);
     // Phase 37 slice B: mark a container's elements as retained

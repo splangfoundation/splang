@@ -630,6 +630,14 @@ void IRModule::initRuntimeDeclarations() {
     // i64 sp_rt_mem_live_objects()
     createFunction("sp_rt_mem_live_objects", IRType::getInt64(), {}, true);
 
+    createFunction("sp_rt_mem_live_allocations", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_total_allocations", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_total_frees", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_live_bytes", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_peak_bytes", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_arc_retains", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_arc_releases", IRType::getInt64(), {}, true);
+
     // ptr sp_rt_str_concat(ptr, ptr)
     createFunction("sp_rt_str_concat", IRType::getPointer(IRType::getInt8()),
                    {std::make_shared<ParameterValue>(IRType::getPointer(IRType::getInt8()), "s1", 0),

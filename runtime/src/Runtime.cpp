@@ -15,6 +15,7 @@
 #include <ctime>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <cassert>
 #if defined(_WIN32) || defined(_WIN64)
@@ -528,7 +529,33 @@ void sp_rt_panic(const char* msg) {
 }
 
 static std::atomic<uint64_t> g_allocated_bytes{0};
+static std::atomic<uint64_t> g_peak_bytes{0};
+static std::atomic<uint64_t> g_live_allocations{0};
+static std::atomic<uint64_t> g_total_allocations{0};
+static std::atomic<uint64_t> g_total_frees{0};
+static std::atomic<uint64_t> g_arc_retains{0};
+static std::atomic<uint64_t> g_arc_releases{0};
 static std::atomic<uint64_t> g_active_arc_objects{0};
+
+static std::mutex g_plain_alloc_mutex;
+static std::unordered_map<void*, uint64_t> g_plain_allocs;
+
+static void add_allocated_bytes(uint64_t delta) {
+    uint64_t cur = g_allocated_bytes.fetch_add(delta, std::memory_order_relaxed) + delta;
+    uint64_t peak = g_peak_bytes.load(std::memory_order_relaxed);
+    while (cur > peak && !g_peak_bytes.compare_exchange_weak(peak, cur, std::memory_order_relaxed)) {
+    }
+}
+
+static void sub_allocated_bytes(uint64_t delta) {
+    uint64_t cur = g_allocated_bytes.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        uint64_t next = (cur > delta) ? (cur - delta) : 0;
+        if (g_allocated_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
 
 void* sp_rt_alloc(uint64_t size) {
     if (size == 0) size = 1;
@@ -537,7 +564,13 @@ void* sp_rt_alloc(uint64_t size) {
         std::cerr << "Out of memory in sp_rt_alloc\n";
         std::abort();
     }
-    g_allocated_bytes.fetch_add(size, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_plain_alloc_mutex);
+        g_plain_allocs.emplace(ptr, size);
+    }
+    add_allocated_bytes(size);
+    g_live_allocations.fetch_add(1, std::memory_order_relaxed);
+    g_total_allocations.fetch_add(1, std::memory_order_relaxed);
     return ptr;
 }
 
@@ -601,7 +634,9 @@ void* sp_rt_arc_alloc(uint64_t size, SPDestructorFn dtor) {
     header->allocated_size = static_cast<uint32_t>(size);
     header->destructor = dtor;
 
-    g_allocated_bytes.fetch_add(total_size, std::memory_order_relaxed);
+    add_allocated_bytes(total_size);
+    g_live_allocations.fetch_add(1, std::memory_order_relaxed);
+    g_total_allocations.fetch_add(1, std::memory_order_relaxed);
     g_active_arc_objects.fetch_add(1, std::memory_order_relaxed);
 
     void* payload = reinterpret_cast<uint8_t*>(header) + sizeof(SPObjectHeader);
@@ -629,6 +664,7 @@ void* sp_rt_retain(void* ptr) {
     auto* header = get_arc_header(ptr);
     if (header) {
         header->strong_count.fetch_add(1, std::memory_order_relaxed);
+        g_arc_retains.fetch_add(1, std::memory_order_relaxed);
     }
     return ptr;
 }
@@ -637,6 +673,7 @@ void sp_rt_release(void* ptr) {
     auto* header = get_arc_header(ptr);
     if (!header) return;
 
+    g_arc_releases.fetch_add(1, std::memory_order_relaxed);
     if (header->strong_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         // Last strong reference released: invoke destructor
         if (header->destructor) {
@@ -665,6 +702,22 @@ void sp_rt_free(void* ptr) {
     if (get_arc_header(ptr)) {
         sp_rt_release(ptr);
         return;
+    }
+    uint64_t trackedSize = 0;
+    bool foundTracked = false;
+    {
+        std::lock_guard<std::mutex> lock(g_plain_alloc_mutex);
+        auto it = g_plain_allocs.find(ptr);
+        if (it != g_plain_allocs.end()) {
+            trackedSize = it->second;
+            foundTracked = true;
+            g_plain_allocs.erase(it);
+        }
+    }
+    if (foundTracked) {
+        sub_allocated_bytes(trackedSize);
+        g_live_allocations.fetch_sub(1, std::memory_order_relaxed);
+        g_total_frees.fetch_add(1, std::memory_order_relaxed);
     }
     std::free(ptr);
 }
@@ -708,7 +761,9 @@ void sp_rt_weak_release(void* weak_ptr) {
     if (header->weak_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         // Last weak reference dropped: free the memory block
         size_t total_size = sizeof(SPObjectHeader) + header->allocated_size;
-        g_allocated_bytes.fetch_sub(total_size, std::memory_order_relaxed);
+        sub_allocated_bytes(total_size);
+        g_live_allocations.fetch_sub(1, std::memory_order_relaxed);
+        g_total_frees.fetch_add(1, std::memory_order_relaxed);
         header->magic = 0; // invalidate
         // Parent fix (Phase 37 merge): unregister the payload before
         // freeing the header (see get_arc_header).
@@ -828,7 +883,7 @@ void* sp_rt_arena_create(uint64_t initial_capacity) {
     arena->head = block;
     arena->current = block;
 
-    g_allocated_bytes.fetch_add(sizeof(SPArena) + sizeof(SPArenaBlock) + initial_capacity, std::memory_order_relaxed);
+    add_allocated_bytes(sizeof(SPArena) + sizeof(SPArenaBlock) + initial_capacity);
     return arena;
 }
 
@@ -859,7 +914,7 @@ void* sp_rt_arena_alloc(void* arena_ptr, uint64_t size, uint64_t alignment) {
     arena->current = new_block;
     arena->total_allocated += size;
 
-    g_allocated_bytes.fetch_add(sizeof(SPArenaBlock) + new_cap, std::memory_order_relaxed);
+    add_allocated_bytes(sizeof(SPArenaBlock) + new_cap);
     return new_block->buffer;
 }
 
@@ -881,12 +936,12 @@ void sp_rt_arena_destroy(void* arena_ptr) {
     auto* blk = arena->head;
     while (blk) {
         auto* next = blk->next;
-        g_allocated_bytes.fetch_sub(sizeof(SPArenaBlock) + blk->capacity, std::memory_order_relaxed);
+        sub_allocated_bytes(sizeof(SPArenaBlock) + blk->capacity);
         std::free(blk->buffer);
         delete blk;
         blk = next;
     }
-    g_allocated_bytes.fetch_sub(sizeof(SPArena), std::memory_order_relaxed);
+    sub_allocated_bytes(sizeof(SPArena));
     delete arena;
 }
 
@@ -909,6 +964,51 @@ uint64_t sp_rt_mem_active_arc_objects() {
 
 uint64_t sp_rt_mem_live_objects() {
     return sp_rt_mem_active_arc_objects();
+}
+
+SPMemoryStats sp_rt_memory_stats() {
+    SPMemoryStats s{};
+    s.liveAllocations = g_live_allocations.load(std::memory_order_relaxed);
+    s.totalAllocations = g_total_allocations.load(std::memory_order_relaxed);
+    s.totalFrees = g_total_frees.load(std::memory_order_relaxed);
+    s.liveBytes = g_allocated_bytes.load(std::memory_order_relaxed);
+    s.peakBytes = g_peak_bytes.load(std::memory_order_relaxed);
+    s.arcRetains = g_arc_retains.load(std::memory_order_relaxed);
+    s.arcReleases = g_arc_releases.load(std::memory_order_relaxed);
+    return s;
+}
+
+void sp_rt_mem_get_stats(SPMemoryStats* out_stats) {
+    if (!out_stats) return;
+    *out_stats = sp_rt_memory_stats();
+}
+
+uint64_t sp_rt_mem_live_allocations() {
+    return g_live_allocations.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_total_allocations() {
+    return g_total_allocations.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_total_frees() {
+    return g_total_frees.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_live_bytes() {
+    return g_allocated_bytes.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_peak_bytes() {
+    return g_peak_bytes.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_arc_retains() {
+    return g_arc_retains.load(std::memory_order_relaxed);
+}
+
+uint64_t sp_rt_mem_arc_releases() {
+    return g_arc_releases.load(std::memory_order_relaxed);
 }
 
 // Internal structures
