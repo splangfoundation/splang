@@ -72,7 +72,12 @@ RunResult runSPProgramArgs(const std::string& source, const std::string& testNam
     std::string cmd = "\"" + exePath.string() + "\"";
     for (const auto& a : args) cmd += " \"" + a + "\"";
     cmd += " > \"" + outPath + "\" 2>&1";
+#if defined(_WIN32)
+    std::string fullCmd = "\"" + cmd + "\"";
+    int code = std::system(fullCmd.c_str());
+#else
     int code = std::system(cmd.c_str());
+#endif
 
     int exitCode = -1;
 #if defined(_WIN32)

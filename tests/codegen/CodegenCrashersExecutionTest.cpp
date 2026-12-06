@@ -78,7 +78,12 @@ std::string runSPProgram(const std::string& source, const std::string& testName,
     } else {
         cmd = "\"" + exePath.string() + "\" > \"" + outPath + "\" 2>&1";
     }
+#if defined(_WIN32)
+    std::string fullCmd = "\"" + cmd + "\"";
+    int rc = std::system(fullCmd.c_str());
+#else
     int rc = std::system(cmd.c_str());
+#endif
     (void)rc;
     std::ifstream outFile(outPath);
     std::stringstream ss;

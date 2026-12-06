@@ -80,7 +80,12 @@ std::string runSPProgram(const std::string& source, const std::string& testName,
     } else {
         cmd = "\"" + exePath.string() + "\" > \"" + outPath + "\" 2>&1";
     }
+#if defined(_WIN32)
+    std::string fullCmd = "\"" + cmd + "\"";
+    int code = std::system(fullCmd.c_str());
+#else
     int code = std::system(cmd.c_str());
+#endif
     (void)code;
     std::ifstream in(outPath);
     std::ostringstream ss;

@@ -28,6 +28,22 @@ using namespace sp::spm;
 
 namespace {
 
+void setEnvVar(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void unsetEnvVar(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 // Build minimal but valid SP_PACKAGE_ARCHIVE_V1 bytes in memory.
 std::string makeArchive(const std::string& name, const std::string& version,
                         const std::string& libBody) {
@@ -175,22 +191,22 @@ protected:
         m_oldCacheDir = oldCache ? oldCache : "";
         m_cacheDir = m_tempDir / "cache";
         fs::create_directories(m_cacheDir, ec);
-        setenv("SP_CACHE_DIR", m_cacheDir.string().c_str(), 1);
+        setEnvVar("SP_CACHE_DIR", m_cacheDir.string().c_str());
         const char* oldUrl = std::getenv("SP_REGISTRY_URL");
         m_oldRegistryUrl = oldUrl ? oldUrl : "";
-        unsetenv("SP_REGISTRY_URL");
+        unsetEnvVar("SP_REGISTRY_URL");
     }
 
     void TearDown() override {
         if (m_oldCacheDir.empty()) {
-            unsetenv("SP_CACHE_DIR");
+            unsetEnvVar("SP_CACHE_DIR");
         } else {
-            setenv("SP_CACHE_DIR", m_oldCacheDir.c_str(), 1);
+            setEnvVar("SP_CACHE_DIR", m_oldCacheDir.c_str());
         }
         if (m_oldRegistryUrl.empty()) {
-            unsetenv("SP_REGISTRY_URL");
+            unsetEnvVar("SP_REGISTRY_URL");
         } else {
-            setenv("SP_REGISTRY_URL", m_oldRegistryUrl.c_str(), 1);
+            setEnvVar("SP_REGISTRY_URL", m_oldRegistryUrl.c_str());
         }
         std::error_code ec;
         fs::remove_all(m_tempDir, ec);
@@ -278,7 +294,7 @@ TEST_F(RegistryEcosystemTest, ClientResolvesBaseUrlExplicitThenEnvThenDefault) {
     EXPECT_EQ(HttpRegistryClient::resolveBaseUrl("https://example.invalid/"), "https://example.invalid");
     EXPECT_EQ(HttpRegistryClient::defaultBaseUrl(), "http://127.0.0.1:8090");
     EXPECT_EQ(HttpRegistryClient::resolveBaseUrl(""), "http://127.0.0.1:8090");
-    setenv("SP_REGISTRY_URL", "http://127.0.0.1:9999/", 1);
+    setEnvVar("SP_REGISTRY_URL", "http://127.0.0.1:9999/");
     EXPECT_EQ(HttpRegistryClient::resolveBaseUrl(""), "http://127.0.0.1:9999");
     EXPECT_EQ(HttpRegistryClient::resolveBaseUrl("http://other.invalid"), "http://other.invalid");
 }

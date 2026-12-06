@@ -9,6 +9,23 @@
 namespace fs = std::filesystem;
 using namespace sp::spm;
 
+namespace {
+void setEnvVar(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+void unsetEnvVar(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+} // namespace
+
 class BuildOrchestratorTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -60,7 +77,7 @@ TEST_F(BuildOrchestratorTest, SearchRegistry) {
     // listening on localhost:8090 when the suite runs. (Phase 4 slice A)
     const char* oldUrl = std::getenv("SP_REGISTRY_URL");
     std::string savedUrl = oldUrl ? oldUrl : "";
-    setenv("SP_REGISTRY_URL", "http://127.0.0.1:9/", 1);
+    setEnvVar("SP_REGISTRY_URL", "http://127.0.0.1:9/");
 
     auto mathResults = BuildOrchestrator::search("math");
     EXPECT_FALSE(mathResults.empty());
@@ -78,9 +95,9 @@ TEST_F(BuildOrchestratorTest, SearchRegistry) {
     EXPECT_TRUE(emptyResults.empty());
 
     if (savedUrl.empty()) {
-        unsetenv("SP_REGISTRY_URL");
+        unsetEnvVar("SP_REGISTRY_URL");
     } else {
-        setenv("SP_REGISTRY_URL", savedUrl.c_str(), 1);
+        setEnvVar("SP_REGISTRY_URL", savedUrl.c_str());
     }
 }
 
