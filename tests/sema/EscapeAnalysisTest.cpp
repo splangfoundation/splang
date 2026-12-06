@@ -243,3 +243,38 @@ TEST(EscapeAnalysisTest, ObjectCapturedByClosureEscapesWithoutBeingReturned) {
     EXPECT_TRUE(escapeAnalysis.escapes("testClosureCapture", "w"));
     EXPECT_EQ(escapeAnalysis.getEscapeState("testClosureCapture", "w"), EscapeState::GlobalEscaping);
 }
+
+TEST(EscapeAnalysisTest, ReassignedShadowedAndSafeAliasElisionChecks) {
+    DiagnosticEngine diag(std::cerr);
+    std::string source = R"(
+        class Node { int v; }
+
+        fn helper(Node p) -> int {
+            var a = p;
+            var b = a;
+            var r = p;
+            r = new Node();
+            {
+                var shad = p;
+            }
+            {
+                var shad = p;
+            }
+            return b.v;
+        }
+    )";
+
+    auto program = parseSource(source, diag);
+    ASSERT_NE(program, nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+
+    EscapeAnalysis escapeAnalysis;
+    escapeAnalysis.analyze(*program);
+
+    const auto* summary = escapeAnalysis.getSummary("helper");
+    ASSERT_NE(summary, nullptr);
+    EXPECT_TRUE(summary->canElideAlias("a", "p"));
+    EXPECT_TRUE(summary->canElideAlias("b", "a"));
+    EXPECT_FALSE(summary->canElideAlias("r", "p"));
+    EXPECT_FALSE(summary->canElideAlias("shad", "p"));
+}

@@ -4028,3 +4028,144 @@ TEST(ExecutionTest, FunctionalCollectionsAndBuiltinsWithClosures) {
     EXPECT_NE(output.find("hm_all=true"), std::string::npos) << output;
     EXPECT_NE(output.find("hm_total=30"), std::string::npos) << output;
 }
+
+TEST(ExecutionTest, NoInitResultLocalAndMatchEarlyReturnZeroLeak) {
+    const std::string source = R"sp(
+        extern "C" {
+            fn sp_rt_mem_live_objects() -> int64;
+        }
+
+        class Payload {
+            public int n;
+            public Payload(int v) { this.n = v; }
+        }
+
+        fn makeOk(int v) -> Result<Payload, string> {
+            return Result.Ok(new Payload(v));
+        }
+
+        fn matchEarlyReturnScalar(bool ok) -> int {
+            if (!ok) {
+                match makeOk(41) {
+                    Result.Ok(p) => { return p.n + 1; },
+                    Result.Err(e) => { return -1; }
+                }
+            }
+            match makeOk(99) {
+                Result.Ok(p) => { return p.n; },
+                Result.Err(e) => { return -1; }
+            }
+            return -1;
+        }
+
+        fn matchEarlyReturnBorrowed(int v) -> Payload {
+            match makeOk(v) {
+                Result.Ok(p) => { return p; },
+                Result.Err(e) => { return new Payload(-1); }
+            }
+            return new Payload(-1);
+        }
+
+        fn testNoInitResultAndLoops() -> int {
+            var sum = 0;
+            {
+                Result<Payload, string> deferred;
+                deferred = makeOk(10);
+                deferred = makeOk(20);
+                sum = sum + deferred.unwrap().n;
+            }
+            for (var i = 0; i < 4; i = i + 1) {
+                match makeOk(i + 1) {
+                    Result.Ok(p) => {
+                        if (i == 2) {
+                            continue;
+                        }
+                        if (i == 3) {
+                            sum = sum + p.n;
+                            break;
+                        }
+                        sum = sum + p.n;
+                    },
+                    Result.Err(e) => { break; }
+                }
+            }
+            return sum;
+        }
+
+        fn main() {
+            println("before=" + sp_rt_mem_live_objects());
+            println("scalar=" + matchEarlyReturnScalar(false));
+            {
+                var p = matchEarlyReturnBorrowed(77);
+                println("borrowed=" + p.n);
+            }
+            println("loop_sum=" + testNoInitResultAndLoops());
+            println("after=" + sp_rt_mem_live_objects());
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_noinit_result_match_return");
+    EXPECT_NE(output.find("before=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("scalar=42"), std::string::npos) << output;
+    EXPECT_NE(output.find("borrowed=77"), std::string::npos) << output;
+    EXPECT_NE(output.find("loop_sum=27"), std::string::npos) << output;
+    EXPECT_NE(output.find("after=0"), std::string::npos) << output;
+}
+
+TEST(ExecutionTest, WeakSafeNavCoalesceNullableAndElisionZeroLeak) {
+    const std::string source = R"sp(
+        extern "C" {
+            fn sp_rt_mem_live_objects() -> int64;
+        }
+
+        class Node {
+            public int n;
+            public Node(int v) { this.n = v; }
+        }
+
+        class Holder {
+            public weak Node? target;
+        }
+
+        fn sumWithAliases(Holder h, bool flag) -> int {
+            var total = 0;
+            var i = 0;
+            while (i < 50) {
+                var a = h;
+                var b = a;
+                Holder? opt = flag ? a : null;
+                var safeRead = opt?.target?.n ?? 0;
+                var coalRead = (b.target ?? new Node(9)).n;
+                var ternRead = (i % 2 == 0 ? b.target : new Node(3))?.n ?? 0;
+                total = total + safeRead + (coalRead - coalRead) + (ternRead - ternRead);
+                opt = null;
+                i = i + 1;
+            }
+            return total;
+        }
+
+        fn main() {
+            println("before=" + sp_rt_mem_live_objects());
+            {
+                var node = new Node(11);
+                var holder = new Holder();
+                holder.target = node;
+
+                println("sum=" + sumWithAliases(holder, true));
+                println("null_safe=" + sumWithAliases(holder, false));
+
+                Node? strongRef = holder.target;
+                println("strong=" + strongRef?.n);
+                strongRef = null;
+            }
+            println("after=" + sp_rt_mem_live_objects());
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_weak_safenav_elision");
+    EXPECT_NE(output.find("before=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("sum=550"), std::string::npos) << output;
+    EXPECT_NE(output.find("null_safe=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("strong=11"), std::string::npos) << output;
+    EXPECT_NE(output.find("after=0"), std::string::npos) << output;
+}

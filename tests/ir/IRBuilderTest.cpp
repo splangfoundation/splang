@@ -1443,3 +1443,77 @@ TEST(IRVerifierTest, WellFormedModulePasses) {
     EXPECT_TRUE(verifier.verify(*module));
     EXPECT_TRUE(verifier.getErrors().empty());
 }
+
+TEST(IRBuilderTest, ArcElisionReducesRetainReleaseCount) {
+    const std::string source = R"(
+        class Item {
+            int val;
+            public Item(int v) { this.val = v; }
+        }
+
+        fn sumLocalAliases(Item p) -> int {
+            var a = p;
+            var b = a;
+            var local = new Item(10);
+            var c = local;
+            var reassigned = p;
+            reassigned = new Item(20);
+            return a.val + b.val + c.val + reassigned.val;
+        }
+
+        fn main() -> int {
+            var root = new Item(5);
+            return sumLocalAliases(root);
+        }
+    )";
+
+    auto buildWithToggle = [&](bool enableElision, size_t& outElided) -> std::string {
+        diagnostics::DiagnosticEngine diags(std::cerr);
+        lexer::Lexer lexer(source, "arc_elision.sp", &diags);
+        auto tokens = lexer.tokenizeAll();
+        if (diags.hasErrors()) return "";
+        parser::Parser parser(tokens, "arc_elision.sp", &diags);
+        auto program = parser.parseProgram();
+        if (diags.hasErrors() || !program) return "";
+        sema::SemanticAnalyzer sema(diags);
+        if (!sema.analyze(*program) || diags.hasErrors()) return "";
+
+        ir::IRBuilder builder(sema);
+        builder.setArcElisionEnabled(enableElision);
+        auto module = builder.build(*program, "arc_elision");
+        if (!module) return "";
+        outElided = builder.getElidedRetainReleasePairs();
+        ir::IRPrinter printer;
+        return printer.print(*module);
+    };
+
+    auto countOccurrences = [](const std::string& haystack, const std::string& needle) -> size_t {
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+
+    size_t elidedOff = 999;
+    size_t elidedOn = 0;
+    std::string irNoElision = buildWithToggle(false, elidedOff);
+    std::string irElided = buildWithToggle(true, elidedOn);
+    ASSERT_FALSE(irNoElision.empty());
+    ASSERT_FALSE(irElided.empty());
+
+    EXPECT_EQ(elidedOff, 0u);
+    EXPECT_GE(elidedOn, 3u);
+
+    size_t retainOff = countOccurrences(irNoElision, "sp_rt_retain");
+    size_t releaseOff = countOccurrences(irNoElision, "sp_rt_release");
+    size_t retainOn = countOccurrences(irElided, "sp_rt_retain");
+    size_t releaseOn = countOccurrences(irElided, "sp_rt_release");
+
+    EXPECT_LT(retainOn, retainOff);
+    EXPECT_LT(releaseOn, releaseOff);
+    EXPECT_EQ(retainOff - retainOn, elidedOn);
+    EXPECT_EQ(releaseOff - releaseOn, elidedOn);
+}
