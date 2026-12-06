@@ -2035,6 +2035,7 @@ IRTypePtr IRBuilder::mapType(const sema::Type* type) const {
         case sema::TypeKind::Interface:
         case sema::TypeKind::Struct:
         case sema::TypeKind::Pointer:
+        case sema::TypeKind::Function:
             return IRType::getPointer();
         case sema::TypeKind::Nullable: {
             const auto* nullT = static_cast<const sema::NullableType*>(type);
@@ -2057,7 +2058,7 @@ IRTypePtr IRBuilder::mapType(const std::string& typeName) const {
     if (typeName == "float") return IRType::getFloat();
     if (typeName == "double") return IRType::getDouble();
     if (typeName == "string") return IRType::getPointer(IRType::getInt8());
-    if (typeName == "ptr" || typeName.rfind("ptr<", 0) == 0) return IRType::getPointer();
+    if (typeName == "ptr" || typeName.rfind("ptr<", 0) == 0 || typeName.rfind("fn(", 0) == 0) return IRType::getPointer();
 
     if (typeName == "Result" || typeName.rfind("Result<", 0) == 0) {
         return IRType::getStruct("struct.Result", {IRType::getInt32(), IRType::getInt64()});
@@ -11719,7 +11720,6 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
         if (retVal && !retIRType->isVoid()) {
             retVal = emitCastIfNeeded(retVal, retIRType);
             adoptTempValue(rawRetVal);
-            emitRefReturnRetain(*exprBody, retVal);
             popTempScope();
             m_currentBlock->addInstruction(std::make_shared<ReturnInst>(retVal));
         } else {

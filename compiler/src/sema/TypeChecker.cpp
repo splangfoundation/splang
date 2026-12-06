@@ -514,6 +514,7 @@ void TypeChecker::visit(const ast::CallExpr& node) {
             if (sym->isVariable()) {
                 recordCaptureIfOuter(fnName, sym->getType());
             }
+            m_nodeTypes[&callee] = sym->getType();
             auto fnType = std::static_pointer_cast<FunctionType>(sym->getType());
             m_currentExprType = fnType->getReturnType();
             return;
