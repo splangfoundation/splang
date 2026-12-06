@@ -4274,3 +4274,36 @@ TEST(ExecutionTest, AsyncJoinAllRaceCancelAndTimeoutEndToEnd) {
     EXPECT_NE(output.find("tardy_cancelled=true"), std::string::npos) << output;
     EXPECT_NE(output.find("void_ok=true"), std::string::npos) << output;
 }
+
+TEST(ExecutionTest, StdMemStatsTelemetryEndToEnd) {
+    const std::string source = R"sp(
+        import std.mem;
+
+        class Node {
+            public int x;
+            public Node(int v) { this.x = v; }
+        }
+
+        fn makeBoxed() -> int {
+            let n = new Node(42);
+            let alias = n;
+            return alias.x;
+        }
+
+        fn main() {
+            let sBefore = stats();
+            println("sum=" + makeBoxed());
+            let held = new Node(99);
+            let sDuring = stats();
+            println("peak_ge_live=" + (sDuring.peakBytes >= sDuring.liveBytes));
+            println("alloc_grew=" + (sDuring.totalAllocations > sBefore.totalAllocations));
+            println("held_v=" + held.x);
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_std_mem_stats");
+    EXPECT_NE(output.find("sum=42"), std::string::npos) << output;
+    EXPECT_NE(output.find("peak_ge_live=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("alloc_grew=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("held_v=99"), std::string::npos) << output;
+}

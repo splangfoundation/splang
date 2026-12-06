@@ -654,3 +654,81 @@ TEST(HttpTest, RouteGroup_C_ABI_Bridge) {
     sp_rt_http_server_stop(srv);
     sp_rt_http_server_destroy(srv);
 }
+
+TEST(HttpTest, HttpClientConnectionPoolReuseAndStaleRetry) {
+    HttpClient::clearConnectionPool();
+    EXPECT_EQ(HttpClient::pooledConnectionCount(), 0u);
+    uint64_t baseReuse = HttpClient::connectionReuseCount();
+
+    HttpServer server;
+    server.get("/ok", [](const HttpRequest&) {
+        return HttpResponse::ok("pooled-ok");
+    });
+    ASSERT_TRUE(server.listen("127.0.0.1", 0));
+    int port = server.getPort();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ok";
+    auto r1 = HttpClient::get(url);
+    EXPECT_EQ(r1.statusCode, 200);
+    EXPECT_EQ(r1.body, "pooled-ok");
+    EXPECT_GE(HttpClient::pooledConnectionCount(), 1u);
+
+    auto r2 = HttpClient::get(url);
+    auto r3 = HttpClient::get(url);
+    EXPECT_EQ(r2.statusCode, 200);
+    EXPECT_EQ(r3.statusCode, 200);
+    EXPECT_GE(HttpClient::connectionReuseCount(), baseReuse + 2);
+
+    HttpClient::clearConnectionPool();
+    EXPECT_EQ(HttpClient::pooledConnectionCount(), 0u);
+    server.stop();
+
+    // Stale pooled connection recovery: server closes keep-alive socket between requests,
+    // client transparently retries once on a fresh socket and gets "retry".
+    sp::rt::net::TcpListener rawListener;
+    ASSERT_TRUE(rawListener.bindAndListen("127.0.0.1", 0));
+    int rawPort = rawListener.getPort();
+
+    std::thread serverThread([&rawListener]() {
+        auto c1 = rawListener.accept();
+        if (c1 && c1->isValid()) {
+            std::string reqBuf;
+            while (reqBuf.find("\r\n\r\n") == std::string::npos) {
+                std::string ch = c1->readString(1024);
+                if (ch.empty()) break;
+                reqBuf += ch;
+            }
+            c1->writeString("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            // Wait slightly so client has pooled c1, or close immediately before req 2.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            c1->close();
+        }
+        auto c2 = rawListener.accept();
+        if (c2 && c2->isValid()) {
+            std::string reqBuf;
+            while (reqBuf.find("\r\n\r\n") == std::string::npos) {
+                std::string ch = c2->readString(1024);
+                if (ch.empty()) break;
+                reqBuf += ch;
+            }
+            c2->writeString("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry");
+            c2->close();
+        }
+    });
+
+    std::string rawUrl = "http://127.0.0.1:" + std::to_string(rawPort) + "/stale";
+    auto first = HttpClient::get(rawUrl);
+    EXPECT_EQ(first.statusCode, 200);
+    EXPECT_EQ(first.body, "ok");
+
+    // Let server close c1 while it sits idle in the client pool.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto second = HttpClient::get(rawUrl);
+    EXPECT_EQ(second.statusCode, 200);
+    EXPECT_EQ(second.body, "retry");
+
+    serverThread.join();
+    rawListener.close();
+    HttpClient::clearConnectionPool();
+}

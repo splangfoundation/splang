@@ -310,3 +310,40 @@ TEST(RuntimeTest, TypedMapDoubleAndObjectARCStorageAndCombinators) {
     sp_rt_release(list);
     EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc);
 }
+
+TEST(RuntimeTest, MemoryStatsTracksAllocFreePeakAndArcTelemetry) {
+    SPMemoryStats before = sp_rt_memory_stats();
+
+    void* p1 = sp_rt_alloc(256);
+    ASSERT_NE(p1, nullptr);
+    void* a1 = sp_rt_arc_alloc(128, nullptr);
+    ASSERT_NE(a1, nullptr);
+    sp_rt_retain(a1);
+    sp_rt_release(a1);
+
+    SPMemoryStats mid = sp_rt_memory_stats();
+    EXPECT_GE(mid.totalAllocations, before.totalAllocations + 2);
+    EXPECT_EQ(mid.liveAllocations, before.liveAllocations + 2);
+    EXPECT_GT(mid.liveBytes, before.liveBytes);
+    EXPECT_GE(mid.peakBytes, mid.liveBytes);
+    EXPECT_GE(mid.arcRetains, before.arcRetains + 1);
+    EXPECT_GE(mid.arcReleases, before.arcReleases + 1);
+
+    EXPECT_EQ(sp_rt_mem_live_allocations(), mid.liveAllocations);
+    EXPECT_EQ(sp_rt_mem_total_allocations(), mid.totalAllocations);
+    EXPECT_EQ(sp_rt_mem_live_bytes(), mid.liveBytes);
+    EXPECT_EQ(sp_rt_mem_peak_bytes(), mid.peakBytes);
+    EXPECT_EQ(sp_rt_mem_arc_retains(), mid.arcRetains);
+    EXPECT_EQ(sp_rt_mem_arc_releases(), mid.arcReleases);
+
+    sp_rt_free(p1);
+    sp_rt_release(a1);
+
+    SPMemoryStats after{};
+    sp_rt_mem_get_stats(&after);
+    EXPECT_EQ(after.liveAllocations, before.liveAllocations);
+    EXPECT_EQ(after.liveBytes, before.liveBytes);
+    EXPECT_GE(after.totalFrees, before.totalFrees + 2);
+    EXPECT_GE(after.peakBytes, mid.liveBytes);
+    EXPECT_EQ(sp_rt_mem_total_frees(), after.totalFrees);
+}

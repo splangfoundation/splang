@@ -271,3 +271,45 @@ TEST(NetTest, EventLoopErrorEvent) {
     listener.close();
 }
 #endif
+
+TEST(NetTest, EventLoopPollFdCacheReusedWithoutDirtying) {
+    TcpListener listener;
+    ASSERT_TRUE(listener.bindAndListen("127.0.0.1", 0));
+    int port = listener.getPort();
+
+    TcpSocket client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port));
+    auto serverConn = listener.accept();
+    ASSERT_NE(serverConn, nullptr);
+
+    EventLoop loop;
+    EXPECT_TRUE(loop.isPollFdCacheDirty());
+    ASSERT_TRUE(loop.addSocket(serverConn->getHandle(), SP_EVENT_READ));
+    EXPECT_TRUE(loop.isPollFdCacheDirty());
+
+    // First poll builds the cache (on fallback/WSAPoll targets) and clears dirty.
+    EXPECT_EQ(loop.poll(0), 0);
+    if (!loop.usesEpoll() && !loop.usesKqueue()) {
+        EXPECT_FALSE(loop.isPollFdCacheDirty());
+        size_t cap = loop.pollFdCacheCapacity();
+        EXPECT_GE(cap, 1u);
+
+        for (int i = 0; i < 50; ++i) {
+            EXPECT_EQ(loop.poll(0), 0);
+            EXPECT_FALSE(loop.isPollFdCacheDirty());
+            EXPECT_EQ(loop.pollFdCacheCapacity(), cap);
+        }
+
+        // Modifying interest invalidates the cache until the next poll.
+        ASSERT_TRUE(loop.modifySocket(serverConn->getHandle(), SP_EVENT_WRITE));
+        EXPECT_TRUE(loop.isPollFdCacheDirty());
+        EXPECT_EQ(loop.poll(0), 1);
+        EXPECT_FALSE(loop.isPollFdCacheDirty());
+        EXPECT_TRUE(loop.getReadyEvent(0).events & SP_EVENT_WRITE);
+    }
+
+    ASSERT_TRUE(loop.removeSocket(serverConn->getHandle()));
+    client.close();
+    serverConn->close();
+    listener.close();
+}
