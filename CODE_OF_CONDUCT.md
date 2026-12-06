@@ -56,7 +56,7 @@ an individual is officially representing the community in public spaces.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the project leadership at github.com/shantopaul/SP-Language. All
+reported to the project leadership at github.com/splangfoundation/splang. All
 complaints will be reviewed and investigated promptly and fairly.
 
 ## Attribution

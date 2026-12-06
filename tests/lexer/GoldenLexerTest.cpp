@@ -78,15 +78,15 @@ void assertFileTokenizesWithoutErrors(const std::string& relPath) {
 } // namespace
 
 TEST(GoldenLexerTest, TokenizeHelloExample) {
-    assertFileTokenizesWithoutErrors("examples/hello.sp");
+    assertFileTokenizesWithoutErrors("tests/fixtures/hello.sp");
 }
 
 TEST(GoldenLexerTest, TokenizeFibonacciExample) {
-    assertFileTokenizesWithoutErrors("examples/fibonacci.sp");
+    assertFileTokenizesWithoutErrors("tests/fixtures/fibonacci.sp");
 }
 
 TEST(GoldenLexerTest, TokenizeClassesExample) {
-    assertFileTokenizesWithoutErrors("examples/classes.sp");
+    assertFileTokenizesWithoutErrors("tests/fixtures/classes.sp");
 }
 
 TEST(GoldenLexerTest, TokenizeStdlibIO) {

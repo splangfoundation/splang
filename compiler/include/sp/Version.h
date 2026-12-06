@@ -12,6 +12,6 @@ constexpr int SP_VERSION_PATCH = 0;
 constexpr std::string_view SP_HOMEPAGE_URL = "https://splang.shantopaul.com";
 constexpr std::string_view SP_DOCS_URL = "https://docs.splang.shantopaul.com";
 constexpr std::string_view SP_REGISTRY_URL = "https://registry.splang.shantopaul.com";
-constexpr std::string_view SP_REPOSITORY_URL = "https://github.com/shantopaul/SP-Language";
+constexpr std::string_view SP_REPOSITORY_URL = "https://github.com/splangfoundation/splang";
 
 } // namespace sp

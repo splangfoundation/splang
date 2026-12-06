@@ -32,7 +32,7 @@ RUN cmake -B build -G Ninja \
 
 # Compile application binary statically using SP compiler
 # Produces a self-contained static ELF binary with zero shared library dependencies
-RUN ./build/bin/spc build examples/observability_devops.sp \
+RUN ./build/bin/spc build deploy/health_server.sp \
     --release \
     --static \
     -o /app/server

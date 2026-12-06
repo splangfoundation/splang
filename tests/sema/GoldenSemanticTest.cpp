@@ -67,15 +67,15 @@ void assertFileAnalyzesCleanly(const std::string& relPath) {
 } // namespace
 
 TEST(GoldenSemanticTest, AnalyzeHelloExample) {
-    assertFileAnalyzesCleanly("examples/hello.sp");
+    assertFileAnalyzesCleanly("tests/fixtures/hello.sp");
 }
 
 TEST(GoldenSemanticTest, AnalyzeFibonacciExample) {
-    assertFileAnalyzesCleanly("examples/fibonacci.sp");
+    assertFileAnalyzesCleanly("tests/fixtures/fibonacci.sp");
 }
 
 TEST(GoldenSemanticTest, AnalyzeClassesExample) {
-    assertFileAnalyzesCleanly("examples/classes.sp");
+    assertFileAnalyzesCleanly("tests/fixtures/classes.sp");
 }
 
 TEST(GoldenSemanticTest, AnalyzeStdlibIO) {

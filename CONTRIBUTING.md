@@ -27,7 +27,7 @@ Before contributing, please review our core architectural documents:
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/shantopaul/SP-Language.git
+git clone https://github.com/splangfoundation/splang.git
 cd SP-Language
 
 # 2. Configure build with CMake

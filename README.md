@@ -131,7 +131,7 @@ fn main() {
 
 ```bash
 # Clone the repository
-git clone https://github.com/shantopaul/SP-Language.git
+git clone https://github.com/splangfoundation/splang.git
 cd SP-Language
 
 # Build (requires C++17 compiler, CMake 3.20+, LLVM 17+)

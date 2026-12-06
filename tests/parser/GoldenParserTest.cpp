@@ -69,15 +69,15 @@ void assertFileParsesCleanly(const std::string& relPath) {
 } // namespace
 
 TEST(GoldenParserTest, ParseHelloProgram) {
-    assertFileParsesCleanly("examples/hello.sp");
+    assertFileParsesCleanly("tests/fixtures/hello.sp");
 }
 
 TEST(GoldenParserTest, ParseFibonacciProgram) {
-    assertFileParsesCleanly("examples/fibonacci.sp");
+    assertFileParsesCleanly("tests/fixtures/fibonacci.sp");
 }
 
 TEST(GoldenParserTest, ParseClassesProgram) {
-    assertFileParsesCleanly("examples/classes.sp");
+    assertFileParsesCleanly("tests/fixtures/classes.sp");
 }
 
 TEST(GoldenParserTest, ParseStdlibIO) {
