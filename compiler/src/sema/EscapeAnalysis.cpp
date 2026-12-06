@@ -209,7 +209,16 @@ void EscapeAnalysis::propagateAliases() {
 
 void EscapeAnalysis::visit(const ast::LiteralExpr&) {}
 
-void EscapeAnalysis::visit(const ast::IdentifierExpr&) {}
+void EscapeAnalysis::visit(const ast::IdentifierExpr& node) {
+    if (!m_currentSummary || m_lambdaShadowStack.empty()) return;
+    for (const auto& frame : m_lambdaShadowStack) {
+        if (frame.count(node.getName())) return;
+    }
+    const auto& locals = m_currentSummary->getVariables();
+    if (locals.find(node.getName()) != locals.end()) {
+        m_currentSummary->markEscaping(node.getName(), "captured by closure");
+    }
+}
 
 void EscapeAnalysis::visit(const ast::BinaryExpr& node) {
     node.getLeft().accept(*this);
@@ -250,7 +259,13 @@ void EscapeAnalysis::visit(const ast::MapExpr& node) {
 }
 
 void EscapeAnalysis::visit(const ast::LambdaExpr& node) {
+    std::unordered_set<std::string> shadow;
+    for (const auto& p : node.getParams()) {
+        shadow.insert(p.name);
+    }
+    m_lambdaShadowStack.push_back(std::move(shadow));
     node.getBody().accept(*this);
+    m_lambdaShadowStack.pop_back();
 }
 
 void EscapeAnalysis::visit(const ast::TernaryExpr& node) {
@@ -329,6 +344,13 @@ void EscapeAnalysis::visit(const ast::ExprStmt& node) {
 }
 
 void EscapeAnalysis::visit(const ast::VarDeclStmt& node) {
+    if (!m_lambdaShadowStack.empty()) {
+        m_lambdaShadowStack.back().insert(node.getName());
+        if (node.hasInitializer() && node.getInitializer()) {
+            node.getInitializer()->accept(*this);
+        }
+        return;
+    }
     if (m_currentSummary) {
         bool isRef = false;
         if (m_typeChecker && node.getInitializer()) {

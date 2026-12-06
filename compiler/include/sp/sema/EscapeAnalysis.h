@@ -117,6 +117,7 @@ private:
     std::unordered_map<std::string, FunctionEscapeSummary> m_summaries;
     FunctionEscapeSummary* m_currentSummary{nullptr};
     std::unordered_map<std::string, std::unordered_set<std::string>> m_aliasGraph;
+    std::vector<std::unordered_set<std::string>> m_lambdaShadowStack;
 };
 
 } // namespace sp::sema

@@ -6551,6 +6551,102 @@ void IRBuilder::visit(const ast::UnaryExpr& node) {
     m_lastExprValue = resultInst;
 }
 
+void IRBuilder::emitClosureCall(IRValuePtr calleeVal, const sema::TypePtr& semaCalleeType,
+                                std::vector<IRValuePtr> args, const IRTypePtr& returnType,
+                                const ast::CallExpr& callNode) {
+    if (!calleeVal || !m_currentFunction || !m_currentBlock || !m_currentFunction->getEntryBlock()) {
+        m_lastExprValue = nullptr;
+        m_lastExprType = returnType ? returnType : IRType::getVoid();
+        return;
+    }
+
+    if (semaCalleeType && semaCalleeType->isFunction()) {
+        auto fnType = std::dynamic_pointer_cast<sema::FunctionType>(semaCalleeType);
+        if (fnType) {
+            const auto& paramTypes = fnType->getParamTypes();
+            for (size_t i = 0; i < args.size() && i < paramTypes.size(); ++i) {
+                if (paramTypes[i] && args[i]) {
+                    args[i] = emitCastIfNeeded(args[i], mapType(paramTypes[i].get()));
+                }
+            }
+        }
+    }
+
+    IRTypePtr effRetType = returnType ? returnType : IRType::getInt64();
+    std::shared_ptr<AllocaInst> resAlloca = nullptr;
+    if (!effRetType->isVoid()) {
+        resAlloca = std::make_shared<AllocaInst>(effRetType, m_currentFunction->nextTempName("icall_res"));
+        m_currentFunction->getEntryBlock()->addInstruction(resAlloca);
+    }
+
+    auto isCl = std::make_shared<CallInst>(
+        IRType::getInt1(),
+        "sp_rt_is_closure",
+        std::vector<IRValuePtr>{calleeVal},
+        m_currentFunction->nextTempName("is_closure")
+    );
+    m_currentBlock->addInstruction(isCl);
+
+    auto closureBB = createBlock("icall_closure");
+    auto plainBB = createBlock("icall_plain");
+    auto mergeBB = createBlock("icall_merge");
+
+    m_currentBlock->addInstruction(std::make_shared<CondBranchInst>(
+        isCl, closureBB->getName(), plainBB->getName()));
+
+    // Closure dispatch: extract fnPtr and envPtr, prepend envPtr as argument 0
+    setInsertPoint(closureBB);
+    auto fnPtr = std::make_shared<CallInst>(
+        IRType::getPointer(),
+        "sp_rt_closure_fn",
+        std::vector<IRValuePtr>{calleeVal},
+        m_currentFunction->nextTempName("cl_fn")
+    );
+    m_currentBlock->addInstruction(fnPtr);
+    auto envPtr = std::make_shared<CallInst>(
+        IRType::getPointer(),
+        "sp_rt_closure_env",
+        std::vector<IRValuePtr>{calleeVal},
+        m_currentFunction->nextTempName("cl_env")
+    );
+    m_currentBlock->addInstruction(envPtr);
+    std::vector<IRValuePtr> clArgs;
+    clArgs.reserve(args.size() + 1);
+    clArgs.push_back(envPtr);
+    for (const auto& a : args) clArgs.push_back(a);
+
+    std::string clReg = effRetType->isVoid() ? "" : m_currentFunction->nextTempName("cl_ret");
+    auto clCall = std::make_shared<CallInst>(effRetType, fnPtr, std::move(clArgs), clReg);
+    m_currentBlock->addInstruction(clCall);
+    if (!effRetType->isVoid()) {
+        m_currentBlock->addInstruction(std::make_shared<StoreInst>(clCall, resAlloca));
+    }
+    m_currentBlock->addInstruction(std::make_shared<BranchInst>(mergeBB->getName()));
+
+    // Plain raw function pointer dispatch: call calleeVal(args...)
+    setInsertPoint(plainBB);
+    std::string plReg = effRetType->isVoid() ? "" : m_currentFunction->nextTempName("pl_ret");
+    auto plCall = std::make_shared<CallInst>(effRetType, calleeVal, args, plReg);
+    m_currentBlock->addInstruction(plCall);
+    if (!effRetType->isVoid()) {
+        m_currentBlock->addInstruction(std::make_shared<StoreInst>(plCall, resAlloca));
+    }
+    m_currentBlock->addInstruction(std::make_shared<BranchInst>(mergeBB->getName()));
+
+    setInsertPoint(mergeBB);
+    if (!effRetType->isVoid()) {
+        auto loaded = std::make_shared<LoadInst>(
+            effRetType, resAlloca, m_currentFunction->nextTempName("icall"));
+        m_currentBlock->addInstruction(loaded);
+        m_lastExprValue = loaded;
+        m_lastExprType = effRetType;
+        recordTempCallResult(callNode);
+    } else {
+        m_lastExprValue = nullptr;
+        m_lastExprType = effRetType;
+    }
+}
+
 void IRBuilder::visit(const ast::CallExpr& node) {
     // Phase 7 slice C: record the call's result as a pending
     // temporary when it is a +1 producer (destructor runs on every
@@ -10679,7 +10775,7 @@ void IRBuilder::visit(const ast::CallExpr& node) {
     }
 
 
-    // Check if callee is a local variable holding a function pointer
+    // Check if callee is a local variable holding a function pointer or closure
     if (!calleeName.empty()) {
         auto [localAlloca, localType] = lookupVariable(calleeName);
         if (localAlloca != nullptr) {
@@ -10697,13 +10793,8 @@ void IRBuilder::visit(const ast::CallExpr& node) {
 
             auto semaType = m_sema.getNodeType(&node);
             IRTypePtr returnType = semaType ? mapType(semaType.get()) : IRType::getInt64();
-            std::string callReg = returnType->isVoid() ? "" : m_currentFunction->nextTempName("icall");
-
-            auto callInst = std::make_shared<CallInst>(returnType, loadFn, loweredArgs, callReg);
-            m_currentBlock->addInstruction(callInst);
-
-            m_lastExprValue = returnType->isVoid() ? nullptr : callInst;
-            m_lastExprType = returnType;
+            emitClosureCall(loadFn, m_sema.getNodeType(&node.getCallee()),
+                            std::move(loweredArgs), returnType, node);
             return;
         }
     }
@@ -10719,13 +10810,8 @@ void IRBuilder::visit(const ast::CallExpr& node) {
 
         auto semaType = m_sema.getNodeType(&node);
         IRTypePtr returnType = semaType ? mapType(semaType.get()) : IRType::getInt64();
-        std::string callReg = returnType->isVoid() ? "" : m_currentFunction->nextTempName("icall");
-
-        auto callInst = std::make_shared<CallInst>(returnType, calleeVal, loweredArgs, callReg);
-        m_currentBlock->addInstruction(callInst);
-
-        m_lastExprValue = returnType->isVoid() ? nullptr : callInst;
-        m_lastExprType = returnType;
+        emitClosureCall(calleeVal, m_sema.getNodeType(&node.getCallee()),
+                        std::move(loweredArgs), returnType, node);
         return;
     }
 

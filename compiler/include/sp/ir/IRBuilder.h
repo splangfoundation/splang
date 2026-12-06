@@ -186,6 +186,9 @@ private:
     void setInsertPoint(IRBasicBlock* block);
 
     IRValuePtr emitCastIfNeeded(IRValuePtr val, IRTypePtr targetType);
+    void emitClosureCall(IRValuePtr calleeVal, const sema::TypePtr& semaCalleeType,
+                         std::vector<IRValuePtr> args, const IRTypePtr& returnType,
+                         const ast::CallExpr& callNode);
     IRValuePtr convertToStringValue(IRValuePtr val, IRTypePtr valType, const ast::ExpressionNode* exprNode = nullptr);
     IRValuePtr emitCreateTaggedUnion(const std::string& typeName, int32_t tag, IRValuePtr payloadVal);
     void emitPopulateTaggedUnion(IRValuePtr slotPtr, const std::string& typeName, int32_t tag, IRValuePtr payloadVal);
