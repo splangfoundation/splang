@@ -554,6 +554,29 @@ void IRModule::initRuntimeDeclarations() {
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "ptr", 0)},
                    true);
 
+    // Capturing Closures (v4.1.1 Phase 1)
+    // ptr sp_rt_closure_alloc(ptr fn_ptr, i64 env_size, ptr env_dtor)
+    createFunction("sp_rt_closure_alloc", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "fn_ptr", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "env_size", 1),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "env_dtor", 2)},
+                   true);
+
+    // i1 sp_rt_is_closure(ptr cl)
+    createFunction("sp_rt_is_closure", IRType::getInt1(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "cl", 0)},
+                   true);
+
+    // ptr sp_rt_closure_fn(ptr cl)
+    createFunction("sp_rt_closure_fn", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "cl", 0)},
+                   true);
+
+    // ptr sp_rt_closure_env(ptr cl)
+    createFunction("sp_rt_closure_env", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "cl", 0)},
+                   true);
+
     // ptr sp_rt_weak_create(ptr)
     createFunction("sp_rt_weak_create", IRType::getPointer(),
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "ptr", 0)},

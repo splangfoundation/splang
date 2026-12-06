@@ -773,7 +773,7 @@ void IRBuilder::emitAllFunctionDrops() {
 // leaks its share, as today — the safe direction).
 bool IRBuilder::isOwnedValueType(const sema::TypePtr& t) const {
     if (!t) return false;
-    return t->isReferenceType() || t->isArray() || t->isMap();
+    return t->isReferenceType() || t->isArray() || t->isMap() || t->isFunction();
 }
 
 // Phase 9 slice A (ADR-002): tagged-union payload ownership.
@@ -1426,8 +1426,10 @@ bool IRBuilder::isFreshPlusOneExpr(const ast::ExpressionNode& expr) {
                 }
             }
         }
+        if (callRetType && callRetType->isFunction()) return true;
         return false;
     }
+    if (dynamic_cast<const ast::LambdaExpr*>(&expr)) return true;
     // Phase 8 slice C: a weak load produces a fresh +1 share via
     // sp_rt_weak_upgrade (see isWeakLoadExpr).
     if (isWeakLoadExpr(expr)) return true;
@@ -11459,7 +11461,8 @@ void IRBuilder::visit(const ast::MapExpr& node) {
     recordTempLiteralResult(node);
 }
 void IRBuilder::visit(const ast::LambdaExpr& node) {
-    std::string lambdaName = "__sp_lambda_" + std::to_string(m_lambdaCounter++);
+    size_t lambdaId = m_lambdaCounter++;
+    std::string lambdaName = "__sp_lambda_" + std::to_string(lambdaId);
 
     // Determine return type
     auto semaType = m_sema.getNodeType(&node);
@@ -11495,8 +11498,50 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
         retIRType = IRType::getInt64();
     }
 
-    // Determine parameter types
+    // Resolve captured outer variables computed by TypeChecker
+    const auto& semaCaptures = m_sema.getLambdaCaptures(&node);
+    struct ResolvedCapture {
+        sema::LambdaCaptureInfo info;
+        IRValuePtr outerPtr;
+        IRTypePtr irType;
+        bool isOwned;
+        bool isTaggedUnionOwned;
+    };
+    std::vector<ResolvedCapture> resolvedCaptures;
+    for (const auto& cap : semaCaptures) {
+        auto [outerPtr, outerIRType] = lookupVariable(cap.name);
+        if (!outerPtr || !outerIRType) {
+            reportUnsupported(node.getLocation(),
+                              "lambda captures variable '" + cap.name + "'",
+                              "captured variable could not be resolved in enclosing scope");
+            m_lastExprValue = std::make_shared<GlobalVariable>(IRType::getInt8(), "@" + lambdaName);
+            m_lastExprType = IRType::getPointer();
+            return;
+        }
+        bool owned = isOwnedValueType(cap.type) || cap.name == "this";
+        bool tuOwned = !owned && cap.type && taggedUnionHasOwnedPayload(cap.type);
+        resolvedCaptures.push_back({cap, outerPtr, outerIRType, owned, tuOwned});
+    }
+    const bool isCapturing = !resolvedCaptures.empty();
+
+    std::vector<IRTypePtr> envFieldTypes;
+    IRTypePtr envStructType = nullptr;
+    if (isCapturing) {
+        for (const auto& rc : resolvedCaptures) {
+            envFieldTypes.push_back(rc.irType);
+        }
+        envStructType = IRType::getStruct("", std::move(envFieldTypes));
+    }
+
+    // Determine parameter types (capturing closures take ptr %__sp_env as param 0)
     std::vector<std::shared_ptr<ParameterValue>> lambdaParams;
+    std::shared_ptr<ParameterValue> envParam = nullptr;
+    size_t paramOffset = 0;
+    if (isCapturing) {
+        envParam = std::make_shared<ParameterValue>(IRType::getPointer(), "%__sp_env", 0);
+        lambdaParams.push_back(envParam);
+        paramOffset = 1;
+    }
     for (size_t i = 0; i < node.getParams().size(); ++i) {
         const auto& p = node.getParams()[i];
         IRTypePtr pType = IRType::getInt64();
@@ -11508,22 +11553,28 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
                 pType = mapType(fnType->getParamTypes()[i].get());
             }
         }
-        lambdaParams.push_back(std::make_shared<ParameterValue>(pType, "%" + p.name, i));
+        lambdaParams.push_back(std::make_shared<ParameterValue>(pType, "%" + p.name, i + paramOffset));
     }
 
     // Save previous function context and scope stack
     auto prevFunc = m_currentFunction;
     auto prevBlock = m_currentBlock;
-    // Phase 3 slice A: snapshot the enclosing variable names so a
-    // reference to one from the lambda body fails loudly (capturing
-    // lambdas are not lowered). Each snapshot holds ALL enclosing
-    // variables, so nested lambdas only need the innermost frame.
+    auto savedTempScopes = std::move(m_tempScopes);
+    auto savedTempScopeFunction = m_tempScopeFunction;
+    auto savedTempBranchScopes = std::move(m_tempBranchScopes);
+    m_tempScopes.clear();
+    m_tempBranchScopes.clear();
+
+    // Non-capturing lambdas still reject uncaptured outer local names if any appear.
+    // Capturing lambdas bind all captured names directly to environment GEPs below.
     {
         std::unordered_set<std::string> outerVars;
-        for (const auto& scope : m_scopes) {
-            for (const auto& [name, var] : scope) {
-                (void)var;
-                outerVars.insert(name);
+        if (!isCapturing) {
+            for (const auto& scope : m_scopes) {
+                for (const auto& [name, var] : scope) {
+                    (void)var;
+                    outerVars.insert(name);
+                }
             }
         }
         m_lambdaOuterVars.push_back(std::move(outerVars));
@@ -11535,38 +11586,58 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
 
     auto lambdaFunc = m_module->createFunction(lambdaName, retIRType, lambdaParams);
     m_currentFunction = lambdaFunc;
+    m_tempScopeFunction = lambdaFunc;
     auto entryBB = lambdaFunc->createBasicBlock("entry");
     setInsertPoint(entryBB);
     pushScope();
 
+    // Bind captured variables to GEPs inside %__sp_env (entryBB dominates all blocks)
+    if (isCapturing) {
+        for (size_t i = 0; i < resolvedCaptures.size(); ++i) {
+            const auto& rc = resolvedCaptures[i];
+            std::string gepReg = lambdaFunc->nextTempName("cap_" + rc.info.name);
+            auto capGEP = std::make_shared<GetElementPtrInst>(
+                envStructType,
+                envParam,
+                std::vector<IRValuePtr>{
+                    std::make_shared<ConstantInt>(IRType::getInt32(), 0),
+                    std::make_shared<ConstantInt>(IRType::getInt32(), static_cast<int64_t>(i))
+                },
+                gepReg
+            );
+            entryBB->addInstruction(capGEP);
+            declareVariable(rc.info.name, capGEP, rc.irType);
+        }
+    }
+
     // Stack allocas for parameters
     for (size_t i = 0; i < node.getParams().size(); ++i) {
         const auto& p = node.getParams()[i];
-        const auto& paramVal = lambdaParams[i];
+        const auto& paramVal = lambdaParams[i + paramOffset];
         auto allocaInst = std::make_shared<AllocaInst>(paramVal->getType(), "%p_" + p.name);
         entryBB->addInstruction(allocaInst);
         entryBB->addInstruction(std::make_shared<StoreInst>(paramVal, allocaInst));
         declareVariable(p.name, allocaInst, paramVal->getType());
     }
 
-    // Phase 5 slice A: a lambda is a separate function, not part of
-    // the enclosing async fn's state machine — clear the SM state and
-    // the async flag while lowering the body, so an `await` inside a
-    // lambda fails loudly with the E1000 backstop (lambdas cannot be
-    // async; sema's lambda visitor does not reset m_inAsyncContext).
-    // The lambda's own locals use ordinary entry-block allocas.
     auto savedAsyncSM = std::move(m_asyncSM);
     bool savedInAsyncFunction = m_inAsyncFunction;
     m_inAsyncFunction = false;
 
     // Lower body
     if (const auto* exprBody = dynamic_cast<const ast::ExpressionNode*>(&node.getBody())) {
+        pushTempScope();
         exprBody->accept(*this);
+        IRValuePtr rawRetVal = m_lastExprValue;
         IRValuePtr retVal = m_lastExprValue;
         if (retVal && !retIRType->isVoid()) {
             retVal = emitCastIfNeeded(retVal, retIRType);
+            adoptTempValue(rawRetVal);
+            emitRefReturnRetain(*exprBody, retVal);
+            popTempScope();
             m_currentBlock->addInstruction(std::make_shared<ReturnInst>(retVal));
         } else {
+            popTempScope();
             m_currentBlock->addInstruction(std::make_shared<ReturnInst>());
         }
     } else if (const auto* blockBody = dynamic_cast<const ast::BlockStmt*>(&node.getBody())) {
@@ -11575,12 +11646,73 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
             if (m_currentBlock->hasTerminator()) break;
         }
         if (!m_currentBlock->hasTerminator()) {
+            emitAllFunctionDrops();
             if (retIRType->isVoid()) {
                 m_currentBlock->addInstruction(std::make_shared<ReturnInst>());
             } else {
-                m_currentBlock->addInstruction(std::make_shared<ReturnInst>(
-                    std::make_shared<ConstantInt>(retIRType, 0)));
+                m_currentBlock->addInstruction(std::make_shared<ReturnInst>(makeDefaultValue(retIRType)));
             }
+        }
+    }
+
+    // Generate closure environment destructor if any captured slot owns an ARC value
+    std::string dtorName;
+    if (isCapturing) {
+        bool hasOwnedCapture = false;
+        for (const auto& rc : resolvedCaptures) {
+            if (rc.isOwned || rc.isTaggedUnionOwned) {
+                hasOwnedCapture = true;
+                break;
+            }
+        }
+        if (hasOwnedCapture) {
+            dtorName = "__sp_closure_dtor_" + std::to_string(lambdaId);
+            auto dtorEnvParam = std::make_shared<ParameterValue>(IRType::getPointer(), "%env", 0);
+            auto dtorFunc = m_module->createFunction(dtorName, IRType::getVoid(), {dtorEnvParam});
+            m_currentFunction = dtorFunc;
+            auto dtorBB = dtorFunc->createBasicBlock("entry");
+            setInsertPoint(dtorBB);
+
+            for (size_t i = 0; i < resolvedCaptures.size(); ++i) {
+                const auto& rc = resolvedCaptures[i];
+                if (!rc.isOwned && !rc.isTaggedUnionOwned) continue;
+                auto fieldGEP = std::make_shared<GetElementPtrInst>(
+                    envStructType,
+                    dtorEnvParam,
+                    std::vector<IRValuePtr>{
+                        std::make_shared<ConstantInt>(IRType::getInt32(), 0),
+                        std::make_shared<ConstantInt>(IRType::getInt32(), static_cast<int64_t>(i))
+                    },
+                    dtorFunc->nextTempName("dtor_gep")
+                );
+                dtorBB->addInstruction(fieldGEP);
+                if (rc.isOwned) {
+                    auto loadOwned = std::make_shared<LoadInst>(
+                        rc.irType, fieldGEP, dtorFunc->nextTempName("dtor_val"));
+                    dtorBB->addInstruction(loadOwned);
+                    IRValuePtr relPtr = emitCastIfNeeded(loadOwned, IRType::getPointer());
+                    dtorBB->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{relPtr}));
+                } else {
+                    auto tuPayloadGEP = std::make_shared<GetElementPtrInst>(
+                        rc.irType,
+                        fieldGEP,
+                        std::vector<IRValuePtr>{
+                            std::make_shared<ConstantInt>(IRType::getInt32(), 0),
+                            std::make_shared<ConstantInt>(IRType::getInt32(), 1)
+                        },
+                        dtorFunc->nextTempName("dtor_tu_p")
+                    );
+                    dtorBB->addInstruction(tuPayloadGEP);
+                    auto loadPayload = std::make_shared<LoadInst>(
+                        IRType::getInt64(), tuPayloadGEP, dtorFunc->nextTempName("dtor_tu_v"));
+                    dtorBB->addInstruction(loadPayload);
+                    IRValuePtr relPtr = emitCastIfNeeded(loadPayload, IRType::getPointer());
+                    dtorBB->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{relPtr}));
+                }
+            }
+            dtorBB->addInstruction(std::make_shared<ReturnInst>());
         }
     }
 
@@ -11589,12 +11721,89 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     popScope();
     m_scopes = std::move(prevScopes);
     m_refCountedScopes = std::move(prevRefCountedScopes);
+    m_tempScopes = std::move(savedTempScopes);
+    m_tempScopeFunction = savedTempScopeFunction;
+    m_tempBranchScopes = std::move(savedTempBranchScopes);
     m_currentFunction = prevFunc;
     m_currentBlock = prevBlock;
     m_lambdaOuterVars.pop_back();
 
     auto fnPtr = std::make_shared<GlobalVariable>(IRType::getInt8(), "@" + lambdaName);
-    m_lastExprValue = fnPtr;
+    if (!isCapturing) {
+        m_lastExprValue = fnPtr;
+        m_lastExprType = IRType::getPointer();
+        return;
+    }
+
+    int64_t envSizeBytes = std::max<int64_t>(8, asyncStructSizeBytes(envStructType));
+    IRValuePtr dtorVal = dtorName.empty()
+        ? std::static_pointer_cast<IRValue>(std::make_shared<ConstantNull>())
+        : std::static_pointer_cast<IRValue>(std::make_shared<GlobalVariable>(IRType::getInt8(), "@" + dtorName));
+
+    auto clAlloc = std::make_shared<CallInst>(
+        IRType::getPointer(),
+        "sp_rt_closure_alloc",
+        std::vector<IRValuePtr>{
+            fnPtr,
+            std::make_shared<ConstantInt>(IRType::getInt64(), envSizeBytes),
+            dtorVal
+        },
+        m_currentFunction->nextTempName("closure")
+    );
+    m_currentBlock->addInstruction(clAlloc);
+
+    auto envPtrCall = std::make_shared<CallInst>(
+        IRType::getPointer(),
+        "sp_rt_closure_env",
+        std::vector<IRValuePtr>{clAlloc},
+        m_currentFunction->nextTempName("closure_env")
+    );
+    m_currentBlock->addInstruction(envPtrCall);
+
+    for (size_t i = 0; i < resolvedCaptures.size(); ++i) {
+        const auto& rc = resolvedCaptures[i];
+        auto loaded = std::make_shared<LoadInst>(
+            rc.irType, rc.outerPtr, m_currentFunction->nextTempName("cap_load"));
+        m_currentBlock->addInstruction(loaded);
+
+        if (rc.isOwned) {
+            IRValuePtr retArg = emitCastIfNeeded(loaded, IRType::getPointer());
+            m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{retArg}));
+        } else if (rc.isTaggedUnionOwned) {
+            auto payloadGEP = std::make_shared<GetElementPtrInst>(
+                rc.irType,
+                rc.outerPtr,
+                std::vector<IRValuePtr>{
+                    std::make_shared<ConstantInt>(IRType::getInt32(), 0),
+                    std::make_shared<ConstantInt>(IRType::getInt32(), 1)
+                },
+                m_currentFunction->nextTempName("cap_tu_p")
+            );
+            m_currentBlock->addInstruction(payloadGEP);
+            auto loadPayload = std::make_shared<LoadInst>(
+                IRType::getInt64(), payloadGEP, m_currentFunction->nextTempName("cap_tu_v"));
+            m_currentBlock->addInstruction(loadPayload);
+            IRValuePtr retArg = emitCastIfNeeded(loadPayload, IRType::getPointer());
+            m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                IRType::getVoid(), "sp_rt_retain", std::vector<IRValuePtr>{retArg}));
+        }
+
+        auto dstGEP = std::make_shared<GetElementPtrInst>(
+            envStructType,
+            envPtrCall,
+            std::vector<IRValuePtr>{
+                std::make_shared<ConstantInt>(IRType::getInt32(), 0),
+                std::make_shared<ConstantInt>(IRType::getInt32(), static_cast<int64_t>(i))
+            },
+            m_currentFunction->nextTempName("cap_slot")
+        );
+        m_currentBlock->addInstruction(dstGEP);
+        m_currentBlock->addInstruction(std::make_shared<StoreInst>(loaded, dstGEP));
+    }
+
+    recordTempOwnedValue(clAlloc);
+    m_lastExprValue = clAlloc;
     m_lastExprType = IRType::getPointer();
 }
 void IRBuilder::visit(const ast::NewExpr& node) {
