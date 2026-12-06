@@ -922,3 +922,68 @@ TEST(AsyncTest, PendingCountTracksLiveTimersAtScale) {
     EXPECT_EQ(sched.pendingCount(), 0u);
     EXPECT_FALSE(sched.hasPending());
 }
+
+// raceCancel (int): first finisher wins and losing tasks are cancelled.
+TEST(AsyncTest, CAbiRaceCancelIntCancelsLoser) {
+    void* sched = sp_rt_async_default_scheduler();
+    void* slow = sp_rt_async_delayed_i64(sched, 250, 99);
+    void* fast = sp_rt_async_delayed_i64(sched, 5, 7);
+    ASSERT_NE(slow, nullptr);
+    ASSERT_NE(fast, nullptr);
+    void* arr = makeTaskHandleArray({slow, fast});
+    void* combined = sp_rt_async_task_race_cancel_i64(arr, 2);
+    ASSERT_NE(combined, nullptr);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, combined), 7);
+    EXPECT_FALSE(sp_rt_async_task_was_cancelled(combined));
+    EXPECT_TRUE(sp_rt_async_task_was_cancelled(slow));
+    EXPECT_FALSE(sp_rt_async_task_was_cancelled(fast));
+    sp_rt_async_task_destroy(slow);
+    sp_rt_async_task_destroy(fast);
+    sp_rt_async_task_destroy(combined);
+    sp_rt_free(arr);
+}
+
+// timeout (int): completes with status 0 before deadline and cancels timer.
+TEST(AsyncTest, CAbiTimeoutReturnsOkBeforeDeadline) {
+    void* sched = sp_rt_async_default_scheduler();
+    void* fast = sp_rt_async_delayed_i64(sched, 5, 42);
+    ASSERT_NE(fast, nullptr);
+    void* timeoutTask = sp_rt_async_task_timeout_i64(fast, 500);
+    ASSERT_NE(timeoutTask, nullptr);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, timeoutTask), 0);
+    EXPECT_FALSE(sp_rt_async_task_was_cancelled(fast));
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, fast), 42);
+    sp_rt_async_task_destroy(fast);
+    sp_rt_async_task_destroy(timeoutTask);
+}
+
+// timeout (int/void): expires with status 2 and cancels target task; zero/cancelled/null status codes.
+TEST(AsyncTest, CAbiTimeoutExpiresAndCancelsTargetAndEdgeStatuses) {
+    void* sched = sp_rt_async_default_scheduler();
+
+    void* slow = sp_rt_async_delayed_i64(sched, 500, 123);
+    void* timeoutTask = sp_rt_async_task_timeout_i64(slow, 15);
+    ASSERT_NE(timeoutTask, nullptr);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, timeoutTask), 2);
+    EXPECT_TRUE(sp_rt_async_task_was_cancelled(slow));
+    sp_rt_async_task_destroy(slow);
+    sp_rt_async_task_destroy(timeoutTask);
+
+    void* zeroTarget = sp_rt_async_delayed_i64(sched, 500, 1);
+    void* zeroTimeout = sp_rt_async_task_timeout_i64(zeroTarget, 0);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, zeroTimeout), 2);
+    EXPECT_TRUE(sp_rt_async_task_was_cancelled(zeroTarget));
+    sp_rt_async_task_destroy(zeroTarget);
+    sp_rt_async_task_destroy(zeroTimeout);
+
+    void* cancelledTarget = sp_rt_async_delayed_i64(sched, 500, 1);
+    sp_rt_async_task_cancel(cancelledTarget);
+    void* cancelledStatus = sp_rt_async_task_timeout_void(cancelledTarget, 500);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, cancelledStatus), 1);
+    sp_rt_async_task_destroy(cancelledTarget);
+    sp_rt_async_task_destroy(cancelledStatus);
+
+    void* nullStatus = sp_rt_async_task_timeout_i64(nullptr, 100);
+    EXPECT_EQ(sp_rt_async_task_await_i64(sched, nullStatus), 3);
+    sp_rt_async_task_destroy(nullStatus);
+}

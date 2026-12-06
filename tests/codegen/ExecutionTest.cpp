@@ -4169,3 +4169,108 @@ TEST(ExecutionTest, WeakSafeNavCoalesceNullableAndElisionZeroLeak) {
     EXPECT_NE(output.find("strong=11"), std::string::npos) << output;
     EXPECT_NE(output.find("after=0"), std::string::npos) << output;
 }
+
+TEST(ExecutionTest, AsyncResultAndOptionParamsZeroLeak) {
+    const std::string source = R"sp(
+        extern "C" {
+            fn sp_rt_mem_live_objects() -> int64;
+        }
+
+        class Payload {
+            public int value;
+            public Payload(int v) { this.value = v; }
+        }
+
+        async fn combineAsync(
+            res: Result<Payload, string>,
+            opt: Option<Payload>,
+            bonus: Result<int, string>
+        ) -> Result<int, string> {
+            var p = res?;
+            await sleep_async(5);
+            var b = bonus?;
+            var optVal = opt.isSome() ? opt.unwrap().value : 0;
+            return Result.Ok(p.value + optVal + b);
+        }
+
+        async fn run() {
+            var okRes: Result<Payload, string> = Result.Ok(new Payload(30));
+            var errRes: Result<Payload, string> = Result.Err("boom");
+            var someOpt: Option<Payload> = Option.Some(new Payload(5));
+            var noneOpt: Option<Payload> = Option.None();
+
+            var r1 = await combineAsync(okRes, someOpt, Result.Ok(7));
+            var r2 = await combineAsync(Result.Ok(new Payload(10)), noneOpt, Result.Ok(2));
+            var r3 = await combineAsync(errRes, Option.Some(new Payload(99)), Result.Ok(1));
+
+            println("r1=" + r1.unwrap());
+            println("r2=" + r2.unwrap());
+            println("r3_err=" + r3.isErr());
+        }
+
+        fn main() {
+            println("before=" + sp_rt_mem_live_objects());
+            run();
+            println("after=" + sp_rt_mem_live_objects());
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_async_result_option_params");
+    EXPECT_NE(output.find("before=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("r1=42"), std::string::npos) << output;
+    EXPECT_NE(output.find("r2=12"), std::string::npos) << output;
+    EXPECT_NE(output.find("r3_err=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("after=0"), std::string::npos) << output;
+}
+
+TEST(ExecutionTest, AsyncJoinAllRaceCancelAndTimeoutEndToEnd) {
+    const std::string source = R"sp(
+        import std.async;
+
+        async fn slowVal(ms: int, v: int) -> int {
+            await sleep_async(ms);
+            return v;
+        }
+
+        async fn voidFast() {
+            await sleep_async(5);
+        }
+
+        async fn run() {
+            var joined = await Async.joinAllInt([slowVal(15, 11), slowVal(5, 22), slowVal(10, 33)]);
+            println("joined=" + joined[0] + "," + joined[1] + "," + joined[2]);
+
+            var slowTask = slowVal(300, 99);
+            var fastTask = slowVal(5, 7);
+            var winner = await Async.raceCancelInt([slowTask, fastTask]);
+            println("winner=" + winner);
+            println("race_loser_cancelled=" + slowTask.wasCancelled());
+
+            var okRes = await Async.timeoutInt(slowVal(5, 88), 500);
+            println("ok_res=" + okRes.unwrap());
+
+            var tardy = slowVal(400, 55);
+            var timeoutRes = await Async.timeoutInt(tardy, 15);
+            println("timeout_is_err=" + timeoutRes.isErr());
+            println("timeout_is_timeout=" + (timeoutRes.unwrapErr() == AsyncError.Timeout));
+            println("tardy_cancelled=" + tardy.wasCancelled());
+
+            var voidRes = await Async.timeoutVoid(voidFast(), 500);
+            println("void_ok=" + voidRes.unwrap());
+        }
+
+        fn main() {
+            run();
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_async_join_racecancel_timeout");
+    EXPECT_NE(output.find("joined=11,22,33"), std::string::npos) << output;
+    EXPECT_NE(output.find("winner=7"), std::string::npos) << output;
+    EXPECT_NE(output.find("race_loser_cancelled=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok_res=88"), std::string::npos) << output;
+    EXPECT_NE(output.find("timeout_is_err=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("timeout_is_timeout=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("tardy_cancelled=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("void_ok=true"), std::string::npos) << output;
+}

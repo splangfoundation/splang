@@ -1994,3 +1994,77 @@ TEST(TryCatchExecutionTest, ContainerReduceBorrowedResultIsRetainedOnAssign) {
     EXPECT_NE(output.find("live 2"), std::string::npos);
     EXPECT_NE(output.find("after block 0"), std::string::npos);
 }
+
+TEST(TryCatchExecutionTest, BreakAndContinueInsideTryFinallyExecuteFinallyZeroLeak) {
+    const std::string source = R"(
+        extern "C" {
+            fn sp_rt_mem_live_objects() -> int64;
+        }
+
+        class Box {
+            public int v;
+            public Box(int n) { this.v = n; }
+        }
+
+        fn runLoop() -> int {
+            int finCount = 0;
+            int innerFin = 0;
+            int outerFin = 0;
+            int sum = 0;
+            int i = 0;
+            while (i < 6) {
+                i = i + 1;
+                try {
+                    let b = new Box(i * 10);
+                    if (i == 2) {
+                        continue;
+                    }
+                    try {
+                        let inner = new Box(1);
+                        if (i == 4) {
+                            sum = sum + b.v + inner.v;
+                            break;
+                        }
+                        sum = sum + b.v;
+                    } finally {
+                        innerFin = innerFin + 1;
+                    }
+                } finally {
+                    finCount = finCount + 1;
+                }
+            }
+            for (int j = 0; j < 3; j = j + 1) {
+                try {
+                    try {
+                        let c = new Box(j);
+                        if (j == 1) {
+                            break;
+                        }
+                    } finally {
+                        outerFin = outerFin + 1;
+                    }
+                } finally {
+                    outerFin = outerFin + 10;
+                }
+            }
+            println("sum=" + sum);
+            println("finCount=" + finCount);
+            println("innerFin=" + innerFin);
+            println("outerFin=" + outerFin);
+            return sum;
+        }
+
+        fn main() {
+            println("before=" + sp_rt_mem_live_objects());
+            runLoop();
+            println("after=" + sp_rt_mem_live_objects());
+        }
+    )";
+    std::string output = runSPProgram(source, "exec_try_finally_break_continue");
+    EXPECT_NE(output.find("before=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("sum=81"), std::string::npos) << output;
+    EXPECT_NE(output.find("finCount=4"), std::string::npos) << output;
+    EXPECT_NE(output.find("innerFin=3"), std::string::npos) << output;
+    EXPECT_NE(output.find("outerFin=22"), std::string::npos) << output;
+    EXPECT_NE(output.find("after=0"), std::string::npos) << output;
+}
