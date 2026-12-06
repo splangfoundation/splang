@@ -183,6 +183,10 @@ struct HttpClientOptions {
     // never the default. Intended for local development against self-signed
     // test servers only; must never be enabled in production.
     bool insecureSkipVerify{false};
+    // Phase 5 (HTTP/1.1 Keep-Alive Pool): reuse persistent connections per host.
+    bool keepAlive{true};
+    int idleTtlMs{30000};
+    size_t maxIdlePerHost{8};
 };
 
 class HttpClient {
@@ -195,6 +199,10 @@ public:
                              const std::string& contentType = "application/json", int timeoutMs = 5000);
     static HttpResponse post(const std::string& url, const std::string& body,
                              const std::string& contentType, const HttpClientOptions& options);
+
+    static void clearConnectionPool();
+    static size_t pooledConnectionCount();
+    static uint64_t connectionReuseCount();
 };
 
 using HttpHandler = std::function<HttpResponse(const HttpRequest&)>;

@@ -13,6 +13,23 @@ namespace sp::rt::http {
 
 namespace {
 
+int waitSocketReadable(sp_socket_handle_t fd, int timeoutMs) {
+    if (fd == SP_INVALID_SOCKET) return -1;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+#if defined(_WIN32)
+    int ret = WSAPoll(&pfd, 1, timeoutMs);
+#else
+    int ret = ::poll(&pfd, 1, timeoutMs);
+#endif
+    if (ret < 0) return -1;
+    if (ret == 0) return 0;
+    if ((pfd.revents & (POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN)) return -1;
+    return 1;
+}
+
 // Drain OpenSSL's error queue into a readable string (and clear it).
 std::string opensslErrorString() {
     std::string out;
@@ -43,23 +60,25 @@ bool writeAllBytes(net::TcpSocket& sock, SSL* ssl, const std::string& data) {
     return true;
 }
 
-// Read until the peer closes the connection (the client sends
-// "Connection: close", so the server closes after the response).
+// Read one chunk from plaintext or TLS socket (empty on EOF/error).
+std::string readSomeChunk(net::TcpSocket& sock, SSL* ssl) {
+    if (ssl) {
+        std::string buf;
+        buf.resize(8192);
+        int n = SSL_read(ssl, buf.data(), 8192);
+        if (n <= 0) return {};
+        buf.resize(static_cast<size_t>(n));
+        return buf;
+    }
+    return sock.readString(8192);
+}
+
+// Read until the peer closes the connection.
 std::string readUntilClose(net::TcpSocket& sock, SSL* ssl) {
     std::string out;
     while (true) {
-        std::string chunk;
-        if (ssl) {
-            std::string buf;
-            buf.resize(8192);
-            int n = SSL_read(ssl, buf.data(), 8192);
-            if (n <= 0) break;
-            buf.resize(static_cast<size_t>(n));
-            chunk = std::move(buf);
-        } else {
-            chunk = sock.readString(8192);
-            if (chunk.empty()) break;
-        }
+        std::string chunk = readSomeChunk(sock, ssl);
+        if (chunk.empty()) break;
         out += chunk;
     }
     return out;
@@ -107,6 +126,7 @@ public:
     virtual ~Connection() = default;
     virtual std::string readString(size_t maxLength) = 0;
     virtual int64_t writeString(const std::string& str) = 0;
+    virtual int waitReadable(int timeoutMs) = 0;
     virtual bool isValid() const = 0;
     virtual void close() = 0;
 };
@@ -119,6 +139,9 @@ public:
     }
     int64_t writeString(const std::string& str) override {
         return m_sock ? m_sock->writeString(str) : -1;
+    }
+    int waitReadable(int timeoutMs) override {
+        return m_sock ? waitSocketReadable(m_sock->getHandle(), timeoutMs) : -1;
     }
     bool isValid() const override { return m_sock && m_sock->isValid(); }
     void close() override { if (m_sock) m_sock->close(); }
@@ -149,6 +172,11 @@ public:
             total += static_cast<size_t>(n);
         }
         return static_cast<int64_t>(total);
+    }
+    int waitReadable(int timeoutMs) override {
+        if (!m_sock || !m_ssl) return -1;
+        if (SSL_pending(m_ssl) > 0) return 1;
+        return waitSocketReadable(m_sock->getHandle(), timeoutMs);
     }
     bool isValid() const override { return m_sock && m_sock->isValid() && m_ssl != nullptr; }
     void close() override {
@@ -541,8 +569,426 @@ std::string HttpResponse::serialize(bool keepAlive) const {
 }
 
 // ----------------------------------------------------------------------------
-// HttpClient Methods
+// HttpClient Methods & Keep-Alive Pool
 // ----------------------------------------------------------------------------
+
+namespace {
+
+bool containsIgnoreCase(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (equalsIgnoreCase(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct PooledConn {
+    std::unique_ptr<net::TcpSocket> sock;
+    SSL_CTX* ctx{nullptr};
+    SSL* ssl{nullptr};
+    std::chrono::steady_clock::time_point lastUsed{};
+
+    PooledConn() = default;
+    PooledConn(PooledConn&& other) noexcept
+        : sock(std::move(other.sock)),
+          ctx(other.ctx),
+          ssl(other.ssl),
+          lastUsed(other.lastUsed) {
+        other.ctx = nullptr;
+        other.ssl = nullptr;
+    }
+    PooledConn& operator=(PooledConn&& other) noexcept {
+        if (this != &other) {
+            close();
+            sock = std::move(other.sock);
+            ctx = other.ctx;
+            ssl = other.ssl;
+            lastUsed = other.lastUsed;
+            other.ctx = nullptr;
+            other.ssl = nullptr;
+        }
+        return *this;
+    }
+    PooledConn(const PooledConn&) = delete;
+    PooledConn& operator=(const PooledConn&) = delete;
+    ~PooledConn() { close(); }
+
+    void close() {
+        if (ssl) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            ssl = nullptr;
+        }
+        if (ctx) {
+            SSL_CTX_free(ctx);
+            ctx = nullptr;
+        }
+        if (sock) {
+            sock->close();
+            sock.reset();
+        }
+    }
+};
+
+struct ClientPool {
+    std::mutex mtx;
+    std::unordered_map<std::string, std::deque<PooledConn>> idle;
+    std::atomic<uint64_t> reuseCount{0};
+
+    ~ClientPool() { clear(); }
+
+    static std::string makeKey(const std::string& host, int port, const HttpClientOptions& opt) {
+        std::string k = host;
+        k.push_back('\0');
+        k += std::to_string(port);
+        k.push_back('\0');
+        k.push_back(opt.useTls ? '1' : '0');
+        k.push_back(opt.insecureSkipVerify ? '1' : '0');
+        k += opt.caFile;
+        k.push_back('\0');
+        k += opt.caPath;
+        return k;
+    }
+
+    bool acquire(const std::string& key, int idleTtlMs, PooledConn& out) {
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = idle.find(key);
+        if (it == idle.end()) return false;
+        auto& q = it->second;
+        while (!q.empty()) {
+            PooledConn cand = std::move(q.back());
+            q.pop_back();
+            if (!cand.sock || !cand.sock->isValid()) {
+                continue;
+            }
+            if (idleTtlMs >= 0) {
+                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - cand.lastUsed).count();
+                if (ageMs > idleTtlMs) {
+                    continue;
+                }
+            }
+            out = std::move(cand);
+            if (q.empty()) idle.erase(it);
+            return true;
+        }
+        idle.erase(it);
+        return false;
+    }
+
+    void release(const std::string& key, PooledConn conn, size_t maxIdlePerHost, int idleTtlMs) {
+        if (maxIdlePerHost == 0 || !conn.sock || !conn.sock->isValid()) {
+            return;
+        }
+        auto now = std::chrono::steady_clock::now();
+        conn.lastUsed = now;
+        std::lock_guard<std::mutex> lock(mtx);
+        auto& q = idle[key];
+        while (!q.empty() && idleTtlMs >= 0) {
+            auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - q.front().lastUsed).count();
+            if (ageMs > idleTtlMs || !q.front().sock || !q.front().sock->isValid()) {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        while (q.size() >= maxIdlePerHost) {
+            q.pop_front();
+        }
+        q.push_back(std::move(conn));
+    }
+
+    void clear() {
+        std::unordered_map<std::string, std::deque<PooledConn>> drained;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            drained.swap(idle);
+        }
+        // Destructors close all sockets cleanly outside the lock.
+    }
+
+    size_t count() {
+        std::lock_guard<std::mutex> lock(mtx);
+        size_t total = 0;
+        for (const auto& [k, q] : idle) total += q.size();
+        return total;
+    }
+};
+
+ClientPool& getClientPool() {
+    static ClientPool pool;
+    return pool;
+}
+
+bool decodeChunkedBody(net::TcpSocket& sock, SSL* ssl, std::string& rawBuf,
+                       std::string& outBody, bool& outCleanEnd) {
+    size_t pos = 0;
+    outCleanEnd = false;
+    while (true) {
+        size_t lineEnd = rawBuf.find("\r\n", pos);
+        while (lineEnd == std::string::npos) {
+            std::string more = readSomeChunk(sock, ssl);
+            if (more.empty()) return false;
+            rawBuf += more;
+            lineEnd = rawBuf.find("\r\n", pos);
+        }
+        std::string sizeLine = trim(rawBuf.substr(pos, lineEnd - pos));
+        size_t semi = sizeLine.find(';');
+        if (semi != std::string::npos) sizeLine = trim(sizeLine.substr(0, semi));
+        size_t chunkSize = 0;
+        try {
+            chunkSize = std::stoul(sizeLine, nullptr, 16);
+        } catch (...) {
+            return false;
+        }
+        pos = lineEnd + 2;
+        if (chunkSize == 0) {
+            // Consume optional trailer headers up to terminating empty CRLF line.
+            while (true) {
+                size_t trEnd = rawBuf.find("\r\n", pos);
+                while (trEnd == std::string::npos) {
+                    std::string more = readSomeChunk(sock, ssl);
+                    if (more.empty()) {
+                        outCleanEnd = (rawBuf.compare(pos, 2, "\r\n") == 0);
+                        return true;
+                    }
+                    rawBuf += more;
+                    trEnd = rawBuf.find("\r\n", pos);
+                }
+                if (trEnd == pos) {
+                    outCleanEnd = true;
+                    return true;
+                }
+                pos = trEnd + 2;
+            }
+        }
+        size_t needed = pos + chunkSize + 2;
+        while (rawBuf.size() < needed) {
+            std::string more = readSomeChunk(sock, ssl);
+            if (more.empty()) return false;
+            rawBuf += more;
+        }
+        outBody.append(rawBuf, pos, chunkSize);
+        pos += chunkSize + 2;
+        if (pos > 65536) {
+            rawBuf.erase(0, pos);
+            pos = 0;
+        }
+    }
+}
+
+bool readHttpResponse(net::TcpSocket& sock, SSL* ssl, std::string_view reqMethod,
+                      HttpResponse& outRes, bool& outServerKeepAlive, bool& outReadAnyByte) {
+    outReadAnyByte = false;
+    outServerKeepAlive = false;
+    std::string raw;
+    size_t headerEnd = std::string::npos;
+    while (true) {
+        std::string chunk = readSomeChunk(sock, ssl);
+        if (chunk.empty()) break;
+        outReadAnyByte = true;
+        raw += chunk;
+        headerEnd = raw.find("\r\n\r\n");
+        if (headerEnd != std::string::npos) break;
+    }
+
+    if (raw.empty()) {
+        return false;
+    }
+
+    std::string headerBlock = (headerEnd == std::string::npos) ? raw : raw.substr(0, headerEnd);
+    std::istringstream respStream(headerBlock);
+    std::string line;
+    bool isHttp10 = false;
+    if (std::getline(respStream, line)) {
+        line = trim(line);
+        std::istringstream statusLine(line);
+        std::string httpVersion;
+        statusLine >> httpVersion >> outRes.statusCode;
+        isHttp10 = equalsIgnoreCase(httpVersion, "HTTP/1.0");
+        std::getline(statusLine, outRes.statusText);
+        outRes.statusText = trim(outRes.statusText);
+    }
+
+    bool hasContentLength = false;
+    size_t bodyLen = 0;
+    bool isChunked = false;
+    std::string connHdr;
+    while (std::getline(respStream, line)) {
+        line = trim(line);
+        if (line.empty()) break;
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string name = trim(line.substr(0, colon));
+            std::string val = trim(line.substr(colon + 1));
+            if (equalsIgnoreCase(name, "Content-Length")) {
+                try {
+                    bodyLen = std::stoul(val);
+                    hasContentLength = true;
+                } catch (...) {}
+            } else if (equalsIgnoreCase(name, "Transfer-Encoding")) {
+                if (containsIgnoreCase(val, "chunked")) isChunked = true;
+            } else if (equalsIgnoreCase(name, "Connection")) {
+                connHdr = val;
+            }
+            outRes.setHeader(name, val);
+        }
+    }
+
+    if (headerEnd == std::string::npos) {
+        outServerKeepAlive = false;
+        return true;
+    }
+
+    bool wantsKeepAlive = isHttp10
+        ? containsIgnoreCase(connHdr, "keep-alive")
+        : !containsIgnoreCase(connHdr, "close");
+
+    std::string rem = raw.substr(headerEnd + 4);
+    bool noBody = equalsIgnoreCase(reqMethod, "HEAD") ||
+                  outRes.statusCode == 204 ||
+                  outRes.statusCode == 304 ||
+                  (outRes.statusCode >= 100 && outRes.statusCode < 200);
+    if (noBody) {
+        outServerKeepAlive = wantsKeepAlive;
+        return true;
+    }
+
+    if (isChunked) {
+        bool cleanEnd = false;
+        decodeChunkedBody(sock, ssl, rem, outRes.body, cleanEnd);
+        outRes.isChunked = true;
+        outServerKeepAlive = wantsKeepAlive && cleanEnd;
+        return true;
+    }
+
+    if (hasContentLength) {
+        bool eofEarly = false;
+        while (rem.size() < bodyLen) {
+            std::string more = readSomeChunk(sock, ssl);
+            if (more.empty()) {
+                eofEarly = true;
+                break;
+            }
+            rem += more;
+        }
+        outRes.body = rem.substr(0, bodyLen);
+        outServerKeepAlive = wantsKeepAlive && !eofEarly;
+        return true;
+    }
+
+    // Close-delimited response body
+    rem += readUntilClose(sock, ssl);
+    outRes.body = std::move(rem);
+    outServerKeepAlive = false;
+    return true;
+}
+
+bool openClientConnection(const std::string& host, int port, const HttpClientOptions& options,
+                          PooledConn& out, std::string& outErr) {
+    auto sock = std::make_unique<net::TcpSocket>();
+    if (!sock->connect(host, port, options.timeoutMs)) {
+        outErr = "Failed to connect to " + host + ":" + std::to_string(port);
+        return false;
+    }
+
+    SSL_CTX* ctx = nullptr;
+    SSL* ssl = nullptr;
+    if (options.useTls) {
+        OPENSSL_init_ssl(0, nullptr);
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            sock->close();
+            outErr = "TLS: failed to create SSL context";
+            return false;
+        }
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+
+        if (options.insecureSkipVerify) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+        } else {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+            SSL_CTX_set_default_verify_paths(ctx);
+            if (!options.caFile.empty() || !options.caPath.empty()) {
+                if (SSL_CTX_load_verify_locations(ctx,
+                        options.caFile.empty() ? nullptr : options.caFile.c_str(),
+                        options.caPath.empty() ? nullptr : options.caPath.c_str()) != 1) {
+                    outErr = "TLS: failed to load CA file/path: " + opensslErrorString();
+                    SSL_CTX_free(ctx);
+                    sock->close();
+                    return false;
+                }
+            }
+        }
+
+        ssl = SSL_new(ctx);
+        if (!ssl) {
+            outErr = "TLS: failed to create SSL object: " + opensslErrorString();
+            SSL_CTX_free(ctx);
+            sock->close();
+            return false;
+        }
+        if (SSL_set_fd(ssl, static_cast<int>(sock->getHandle())) != 1) {
+            outErr = "TLS: failed to attach socket: " + opensslErrorString();
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            sock->close();
+            return false;
+        }
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        if (!options.insecureSkipVerify) {
+            if (SSL_set1_host(ssl, host.c_str()) != 1) {
+                outErr = "TLS: failed to set verification hostname: " + opensslErrorString();
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                sock->close();
+                return false;
+            }
+            SSL_set_hostflags(ssl, 0);
+        }
+
+        sock->setTimeouts(options.timeoutMs, options.timeoutMs);
+        if (SSL_connect(ssl) <= 0) {
+            outErr = "TLS handshake failed with " + host + ": " + opensslErrorString();
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            sock->close();
+            return false;
+        }
+        if (!options.insecureSkipVerify) {
+            long verifyResult = SSL_get_verify_result(ssl);
+            if (verifyResult != X509_V_OK) {
+                outErr = "TLS certificate verification failed for " + host + ": " +
+                         X509_verify_cert_error_string(verifyResult);
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                sock->close();
+                return false;
+            }
+        }
+    }
+
+    out.sock = std::move(sock);
+    out.ctx = ctx;
+    out.ssl = ssl;
+    return true;
+}
+
+} // anonymous namespace
+
+void HttpClient::clearConnectionPool() {
+    getClientPool().clear();
+}
+
+size_t HttpClient::pooledConnectionCount() {
+    return getClientPool().count();
+}
+
+uint64_t HttpClient::connectionReuseCount() {
+    return getClientPool().reuseCount.load(std::memory_order_relaxed);
+}
 
 HttpResponse HttpClient::send(const HttpRequest& req, const std::string& host, int port, int timeoutMs) {
     HttpClientOptions opts;
@@ -551,92 +997,9 @@ HttpResponse HttpClient::send(const HttpRequest& req, const std::string& host, i
 }
 
 HttpResponse HttpClient::send(const HttpRequest& req, const std::string& host, int port, const HttpClientOptions& options) {
-    net::TcpSocket sock;
-    if (!sock.connect(host, port, options.timeoutMs)) {
-        return HttpResponse::internalError("Failed to connect to " + host + ":" + std::to_string(port));
-    }
-
-    // --- TLS setup (only when requested) -----------------------------------
-    SSL_CTX* ctx = nullptr;
-    SSL* ssl = nullptr;
-    if (options.useTls) {
-        OPENSSL_init_ssl(0, nullptr);
-        ctx = SSL_CTX_new(TLS_client_method());
-        if (!ctx) {
-            sock.close();
-            return HttpResponse::internalError("TLS: failed to create SSL context");
-        }
-        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-
-        if (options.insecureSkipVerify) {
-            // Explicit opt-in only: no chain check, no hostname check.
-            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
-        } else {
-            // Verify the chain against the system CA store by default, plus
-            // any extra CA bundle/path the caller supplied (e.g. a test CA).
-            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
-            SSL_CTX_set_default_verify_paths(ctx);
-            if (!options.caFile.empty() || !options.caPath.empty()) {
-                if (SSL_CTX_load_verify_locations(ctx,
-                        options.caFile.empty() ? nullptr : options.caFile.c_str(),
-                        options.caPath.empty() ? nullptr : options.caPath.c_str()) != 1) {
-                    std::string err = opensslErrorString();
-                    SSL_CTX_free(ctx);
-                    sock.close();
-                    return HttpResponse::internalError("TLS: failed to load CA file/path: " + err);
-                }
-            }
-        }
-
-        ssl = SSL_new(ctx);
-        if (!ssl) {
-            std::string err = opensslErrorString();
-            SSL_CTX_free(ctx);
-            sock.close();
-            return HttpResponse::internalError("TLS: failed to create SSL object: " + err);
-        }
-        if (SSL_set_fd(ssl, static_cast<int>(sock.getHandle())) != 1) {
-            std::string err = opensslErrorString();
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
-            sock.close();
-            return HttpResponse::internalError("TLS: failed to attach socket: " + err);
-        }
-        // SNI so virtual-hosted servers present the right certificate.
-        SSL_set_tlsext_host_name(ssl, host.c_str());
-        if (!options.insecureSkipVerify) {
-            // Hostname verification: OpenSSL checks the cert's SAN (then CN)
-            // against this name during SSL_connect.
-            if (SSL_set1_host(ssl, host.c_str()) != 1) {
-                std::string err = opensslErrorString();
-                SSL_free(ssl);
-                SSL_CTX_free(ctx);
-                sock.close();
-                return HttpResponse::internalError("TLS: failed to set verification hostname: " + err);
-            }
-            SSL_set_hostflags(ssl, 0);
-        }
-
-        // Bound the handshake so a silent peer cannot stall the client.
-        sock.setTimeouts(options.timeoutMs, options.timeoutMs);
-        if (SSL_connect(ssl) <= 0) {
-            std::string err = opensslErrorString();
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
-            sock.close();
-            return HttpResponse::internalError("TLS handshake failed with " + host + ": " + err);
-        }
-        if (!options.insecureSkipVerify) {
-            long verifyResult = SSL_get_verify_result(ssl);
-            if (verifyResult != X509_V_OK) {
-                std::string err = X509_verify_cert_error_string(verifyResult);
-                SSL_free(ssl);
-                SSL_CTX_free(ctx);
-                sock.close();
-                return HttpResponse::internalError("TLS certificate verification failed for " + host + ": " + err);
-            }
-        }
-    }
+    bool clientKeepAlive = options.keepAlive &&
+                           !equalsIgnoreCase(req.getHeader("Connection"), "close") &&
+                           !equalsIgnoreCase(req.getHeader("Upgrade"), "websocket");
 
     std::ostringstream reqStream;
     std::string pathWithQuery = req.path;
@@ -652,64 +1015,58 @@ HttpResponse HttpClient::send(const HttpRequest& req, const std::string& host, i
         reqStream << "Content-Length: " << req.body.size() << "\r\n";
     }
     if (req.getHeader("Connection").empty()) {
-        reqStream << "Connection: close\r\n";
+        reqStream << "Connection: " << (clientKeepAlive ? "keep-alive" : "close") << "\r\n";
     }
     reqStream << "\r\n";
     reqStream << req.body;
+    const std::string reqData = reqStream.str();
 
-    if (!writeAllBytes(sock, ssl, reqStream.str())) {
-        if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
-        sock.close();
-        return HttpResponse::internalError("Failed to send request to " + host + ":" + std::to_string(port));
-    }
+    auto& pool = getClientPool();
+    const std::string poolKey = ClientPool::makeKey(host, port, options);
 
-    std::string fullResp = readUntilClose(sock, ssl);
-    if (ssl) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-    }
-    sock.close();
-
-    if (fullResp.empty()) {
-        return HttpResponse::internalError("Empty response from server");
-    }
-
-    HttpResponse res;
-    std::istringstream respStream(fullResp);
-    std::string line;
-
-    if (std::getline(respStream, line)) {
-        line = trim(line);
-        std::istringstream statusLine(line);
-        std::string httpVersion;
-        statusLine >> httpVersion >> res.statusCode;
-        std::getline(statusLine, res.statusText);
-        res.statusText = trim(res.statusText);
-    }
-
-    size_t bodyLen = 0;
-    while (std::getline(respStream, line)) {
-        line = trim(line);
-        if (line.empty()) break;
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string name = trim(line.substr(0, colon));
-            std::string val = trim(line.substr(colon + 1));
-            if (equalsIgnoreCase(name, "Content-Length")) {
-                try { bodyLen = std::stoul(val); } catch (...) {}
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        PooledConn conn;
+        bool fromPool = false;
+        if (attempt == 0 && clientKeepAlive && pool.acquire(poolKey, options.idleTtlMs, conn)) {
+            fromPool = true;
+        } else {
+            std::string openErr;
+            if (!openClientConnection(host, port, options, conn, openErr)) {
+                return HttpResponse::internalError(openErr);
             }
-            res.setHeader(name, val);
         }
+
+        if (conn.sock) {
+            conn.sock->setTimeouts(options.timeoutMs, options.timeoutMs);
+        }
+        if (!writeAllBytes(*conn.sock, conn.ssl, reqData)) {
+            conn.close();
+            if (fromPool) continue; // Stale pooled socket: retry once with fresh connection.
+            return HttpResponse::internalError("Failed to send request to " + host + ":" + std::to_string(port));
+        }
+
+        HttpResponse res;
+        bool serverKeepAlive = false;
+        bool readAnyByte = false;
+        bool ok = readHttpResponse(*conn.sock, conn.ssl, req.method, res, serverKeepAlive, readAnyByte);
+        if (!ok || !readAnyByte) {
+            conn.close();
+            if (fromPool) continue; // Server closed idle keep-alive socket: retry once cleanly.
+            return HttpResponse::internalError("Empty response from server");
+        }
+
+        if (fromPool) {
+            pool.reuseCount.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (clientKeepAlive && serverKeepAlive) {
+            pool.release(poolKey, std::move(conn), options.maxIdlePerHost, options.idleTtlMs);
+        } else {
+            conn.close();
+        }
+        return res;
     }
 
-    size_t bodyPos = fullResp.find("\r\n\r\n");
-    if (bodyPos != std::string::npos) {
-        bodyPos += 4;
-        res.body = fullResp.substr(bodyPos, bodyLen > 0 ? bodyLen : std::string::npos);
-    }
-
-    return res;
+    return HttpResponse::internalError("Empty response from server");
 }
 
 HttpResponse HttpClient::get(const std::string& url, int timeoutMs) {
@@ -1309,9 +1666,28 @@ void HttpServer::handleClient(std::unique_ptr<net::TcpSocket> client) {
 
     std::string buffer;
     int requestCount = 0;
+    int idleElapsedMs = 0;
 
     // Persistent HTTP/1.1 keep-alive loop
     while (m_running.load() && conn && conn->isValid()) {
+        int ready = conn->waitReadable(15);
+        if (ready == 0) {
+            if (buffer.empty()) {
+                std::lock_guard<std::mutex> lock(m_queueMtx);
+                if (!m_connectionQueue.empty()) {
+                    break; // Yield worker slot to queued client instead of starving on idle keep-alive
+                }
+            }
+            idleElapsedMs += 15;
+            if (m_config.idleTimeoutMs > 0 && idleElapsedMs >= m_config.idleTimeoutMs) {
+                break;
+            }
+            continue;
+        }
+        if (ready < 0) {
+            break;
+        }
+        idleElapsedMs = 0;
         std::string chunk = conn->readString(16384);
         if (chunk.empty()) {
             if (buffer.empty()) {
