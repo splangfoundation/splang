@@ -2353,6 +2353,16 @@ void TypeChecker::visit(const ast::Program& node) {
     for (const auto& decl : node.getDeclarations()) {
         if (decl && decl->getKind() == ast::ASTNodeKind::VarDeclStmt) {
             visit(static_cast<const ast::VarDeclStmt&>(*decl));
+        } else if (decl && decl->getKind() == ast::ASTNodeKind::BlockStmt) {
+            const auto& block = static_cast<const ast::BlockStmt&>(*decl);
+            for (const auto& inner : block.getStatements()) {
+                if (inner && inner->getKind() == ast::ASTNodeKind::VarDeclStmt) {
+                    const auto& varDecl = static_cast<const ast::VarDeclStmt&>(*inner);
+                    if (varDecl.isExternC()) {
+                        visit(varDecl);
+                    }
+                }
+            }
         }
     }
 

@@ -70,6 +70,8 @@ public:
     [[nodiscard]] bool isStatic() const noexcept { return m_isStatic; }
     [[nodiscard]] bool isWeak() const noexcept { return m_isWeak; }
     void setWeak(bool weak) noexcept { m_isWeak = weak; }
+    [[nodiscard]] bool isExternC() const noexcept { return m_isExternC; }
+    void setExternC(bool externC) noexcept { m_isExternC = externC; }
 
     [[nodiscard]] const std::vector<Annotation>& getAnnotations() const noexcept { return m_annotations; }
     void addAnnotation(Annotation annot) { m_annotations.push_back(std::move(annot)); }
@@ -92,6 +94,7 @@ private:
     std::string m_visibility;
     bool m_isStatic{false};
     bool m_isWeak{false};
+    bool m_isExternC{false};
     std::vector<Annotation> m_annotations;
 };
 

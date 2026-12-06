@@ -23,6 +23,7 @@ struct GlobalVariableInfo {
     IRTypePtr type;
     bool isConstant;
     std::string rawValue;
+    bool isExternal{false};
 };
 
 class IRModule {
@@ -43,8 +44,9 @@ public:
         m_structTypes.push_back({std::move(name), std::move(elementTypes)});
     }
 
-    void addGlobalVariable(std::string name, IRTypePtr type, bool isConstant, std::string rawValue) {
-        m_globals.push_back({std::move(name), std::move(type), isConstant, std::move(rawValue)});
+    void addGlobalVariable(std::string name, IRTypePtr type, bool isConstant,
+                           std::string rawValue, bool isExternal = false) {
+        m_globals.push_back({std::move(name), std::move(type), isConstant, std::move(rawValue), isExternal});
     }
 
     IRFunction* createFunction(const std::string& name,

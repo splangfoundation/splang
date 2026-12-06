@@ -1271,6 +1271,8 @@ ast::ASTNodePtr Parser::parseDeclaration() {
                 // value, unlike SP-internal calls (by pointer).
                 if (auto* fn = dynamic_cast<ast::FunctionDecl*>(decl.get())) {
                     fn->setExternC(true);
+                } else if (auto* var = dynamic_cast<ast::VarDeclStmt*>(decl.get())) {
+                    var->setExternC(true);
                 }
                 // Cast ASTNodePtr to StmtPtr since all declarations inherit from StatementNode
                 externDecls.push_back(std::unique_ptr<ast::StatementNode>(static_cast<ast::StatementNode*>(decl.release())));

@@ -53,8 +53,12 @@ std::string IRPrinter::print(const IRModule& module) {
                 }
                 typeStr = "[" + std::to_string(count) + " x ptr]";
             }
-            ss << g.name << " = " << (g.isConstant ? "constant " : "global ")
-               << typeStr << " " << g.rawValue << ", align 8\n";
+            if (g.isExternal) {
+                ss << g.name << " = external global " << typeStr << "\n";
+            } else {
+                ss << g.name << " = " << (g.isConstant ? "constant " : "global ")
+                   << typeStr << " " << g.rawValue << ", align 8\n";
+            }
         }
         ss << "\n";
     }

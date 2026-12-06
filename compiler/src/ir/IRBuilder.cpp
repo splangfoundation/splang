@@ -2688,8 +2688,17 @@ void IRBuilder::visit(const ast::Program& node) {
         for (const auto& decl : node.getDeclarations()) {
             if (const auto* varDecl = dynamic_cast<const ast::VarDeclStmt*>(decl.get())) {
                 globalDecls.push_back(varDecl);
+            } else if (const auto* block = dynamic_cast<const ast::BlockStmt*>(decl.get())) {
+                for (const auto& inner : block->getStatements()) {
+                    if (const auto* varDecl = dynamic_cast<const ast::VarDeclStmt*>(inner.get())) {
+                        if (varDecl->isExternC()) {
+                            globalDecls.push_back(varDecl);
+                        }
+                    }
+                }
             }
         }
+        std::vector<const ast::VarDeclStmt*> initDecls;
         for (const auto* varDecl : globalDecls) {
             IRTypePtr irType;
             if (!varDecl->getType().empty()) {
@@ -2699,11 +2708,18 @@ void IRBuilder::visit(const ast::Program& node) {
                 if (semaType) irType = mapType(semaType.get());
             }
             if (!irType) continue;
-            std::string globalName = "@__sp_global_" + varDecl->getName();
-            m_module->addGlobalVariable(globalName, irType, /*isConstant=*/false, "zeroinitializer");
-            m_globalVars[varDecl->getName()] = GlobalVarInfo{irType, globalName, varDecl->isWeak(), varDecl->isConst()};
+            if (varDecl->isExternC()) {
+                std::string extName = "@" + varDecl->getName();
+                m_module->addGlobalVariable(extName, irType, /*isConstant=*/false, "", /*isExternal=*/true);
+                m_globalVars[varDecl->getName()] = GlobalVarInfo{irType, extName, false, varDecl->isConst()};
+            } else {
+                std::string globalName = "@__sp_global_" + varDecl->getName();
+                m_module->addGlobalVariable(globalName, irType, /*isConstant=*/false, "zeroinitializer");
+                m_globalVars[varDecl->getName()] = GlobalVarInfo{irType, globalName, varDecl->isWeak(), varDecl->isConst()};
+                initDecls.push_back(varDecl);
+            }
         }
-        emitGlobalInitializer(globalDecls);
+        emitGlobalInitializer(initDecls);
     }
 
     // First visit class declarations (generates constructors & methods)
@@ -6730,10 +6746,17 @@ void IRBuilder::visit(const ast::UnaryExpr& node) {
     if (node.getOp() == lexer::TokenType::PlusPlus || node.getOp() == lexer::TokenType::MinusMinus) {
         const auto* ident = dynamic_cast<const ast::IdentifierExpr*>(&node.getOperand());
         if (ident) {
-            auto [allocaPtr, valType] = lookupVariable(ident->getName());
-            if (allocaPtr && valType) {
+            auto [varPtr, valType] = lookupVariable(ident->getName());
+            if (!varPtr) {
+                auto git = m_globalVars.find(ident->getName());
+                if (git != m_globalVars.end() && !git->second.isConst) {
+                    varPtr = std::make_shared<GlobalVariable>(git->second.irType, git->second.globalName);
+                    valType = git->second.irType;
+                }
+            }
+            if (varPtr && valType) {
                 std::string oldValReg = m_currentFunction->nextTempName("old");
-                auto oldVal = std::make_shared<LoadInst>(valType, allocaPtr, oldValReg);
+                auto oldVal = std::make_shared<LoadInst>(valType, varPtr, oldValReg);
                 m_currentBlock->addInstruction(oldVal);
 
                 IROpcode op = (node.getOp() == lexer::TokenType::PlusPlus) ? IROpcode::Add : IROpcode::Sub;
@@ -6742,7 +6765,7 @@ void IRBuilder::visit(const ast::UnaryExpr& node) {
                 auto newVal = std::make_shared<BinaryInst>(op, oldVal, one, newValReg);
                 m_currentBlock->addInstruction(newVal);
 
-                m_currentBlock->addInstruction(std::make_shared<StoreInst>(newVal, allocaPtr));
+                m_currentBlock->addInstruction(std::make_shared<StoreInst>(newVal, varPtr));
 
                 if (node.isPrefix()) {
                     m_lastExprValue = newVal;
@@ -6778,8 +6801,20 @@ void IRBuilder::visit(const ast::UnaryExpr& node) {
                 m_lastExprType = IRType::getPointer();
                 return;
             }
+            auto git = m_globalVars.find(ident->getName());
+            if (git != m_globalVars.end()) {
+                m_lastExprValue = std::make_shared<GlobalVariable>(git->second.irType, git->second.globalName);
+                m_lastExprType = IRType::getPointer();
+                return;
+            }
         }
         if (const auto* mem = dynamic_cast<const ast::MemberExpr*>(&node.getOperand())) {
+            IRTypePtr fieldType;
+            if (IRValuePtr memberPtr = emitMemberPointer(*mem, fieldType)) {
+                m_lastExprValue = memberPtr;
+                m_lastExprType = IRType::getPointer();
+                return;
+            }
             mem->getObject().accept(*this);
             IRValuePtr objVal = m_lastExprValue;
             auto objSemaType = m_sema.getNodeType(&mem->getObject());
