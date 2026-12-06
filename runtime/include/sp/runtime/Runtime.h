@@ -875,6 +875,12 @@ extern "C" {
     // OpenAPI & Swagger UI / Redoc HTML
     const char* sp_rt_openapi_swagger_html(const char* title, const char* spec_url);
     const char* sp_rt_openapi_redoc_html(const char* title, const char* spec_url);
+
+    // Capturing Closures (v4.1.1 Phase 1)
+    void*       sp_rt_closure_alloc(void* fn_ptr, uint64_t env_size, SPDestructorFn env_dtor);
+    bool        sp_rt_is_closure(void* ptr);
+    void*       sp_rt_closure_fn(void* ptr);
+    void*       sp_rt_closure_env(void* ptr);
 }
 
 

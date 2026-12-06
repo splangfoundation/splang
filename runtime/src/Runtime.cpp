@@ -737,6 +737,64 @@ void* sp_rt_weak_upgrade(void* weak_ptr) {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 1 (v4.1.1): Capturing Closures (ARC-managed closure + environment)
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr uint32_t SP_CLOSURE_MAGIC = 0x5350434C; // 'SPCL'
+
+struct SPClosureObject {
+    uint32_t magic;
+    uint32_t reserved;
+    SPDestructorFn env_dtor;
+    void* fn_ptr;
+    void* env_ptr;
+};
+
+static void sp_rt_closure_destroy(void* payload) {
+    if (!payload) return;
+    auto* cl = static_cast<SPClosureObject*>(payload);
+    if (cl->magic != SP_CLOSURE_MAGIC) return;
+    if (cl->env_dtor && cl->env_ptr) {
+        cl->env_dtor(cl->env_ptr);
+    }
+    cl->magic = 0;
+}
+} // namespace
+
+void* sp_rt_closure_alloc(void* fn_ptr, uint64_t env_size, SPDestructorFn env_dtor) {
+    void* raw = sp_rt_arc_alloc(sizeof(SPClosureObject) + env_size, sp_rt_closure_destroy);
+    if (!raw) return nullptr;
+    auto* cl = static_cast<SPClosureObject*>(raw);
+    cl->magic = SP_CLOSURE_MAGIC;
+    cl->reserved = 0;
+    cl->env_dtor = env_dtor;
+    cl->fn_ptr = fn_ptr;
+    cl->env_ptr = env_size > 0 ? reinterpret_cast<uint8_t*>(raw) + sizeof(SPClosureObject) : nullptr;
+    return raw;
+}
+
+bool sp_rt_is_closure(void* ptr) {
+    if (!get_arc_header(ptr)) return false;
+    auto* cl = static_cast<SPClosureObject*>(ptr);
+    return cl->magic == SP_CLOSURE_MAGIC;
+}
+
+void* sp_rt_closure_fn(void* ptr) {
+    if (sp_rt_is_closure(ptr)) {
+        return static_cast<SPClosureObject*>(ptr)->fn_ptr;
+    }
+    return ptr;
+}
+
+void* sp_rt_closure_env(void* ptr) {
+    if (sp_rt_is_closure(ptr)) {
+        return static_cast<SPClosureObject*>(ptr)->env_ptr;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Phase 11: Memory Arena Subsystem (std.mem.Arena)
 // ---------------------------------------------------------------------------
 
@@ -1997,6 +2055,28 @@ void sp_rt_pq_mark_ref_elements(void* pq) {
 }
 
 // Higher-order collection functions
+namespace {
+static int64_t sp_call_unary_i64(void* callable, int64_t arg) {
+    if (!callable) return 0;
+    if (sp_rt_is_closure(callable)) {
+        auto fn = reinterpret_cast<int64_t (*)(void*, int64_t)>(sp_rt_closure_fn(callable));
+        return fn(sp_rt_closure_env(callable), arg);
+    }
+    auto fn = reinterpret_cast<int64_t (*)(int64_t)>(callable);
+    return fn(arg);
+}
+
+static int64_t sp_call_binary_i64(void* callable, int64_t a, int64_t b) {
+    if (!callable) return a + b;
+    if (sp_rt_is_closure(callable)) {
+        auto fn = reinterpret_cast<int64_t (*)(void*, int64_t, int64_t)>(sp_rt_closure_fn(callable));
+        return fn(sp_rt_closure_env(callable), a, b);
+    }
+    auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(callable);
+    return fn(a, b);
+}
+} // namespace
+
 void* sp_rt_array_map(void* arr, int64_t (*fn)(int64_t)) {
     if (!arr) return nullptr;
     int64_t len = sp_rt_array_length(arr);
@@ -2004,7 +2084,7 @@ void* sp_rt_array_map(void* arr, int64_t (*fn)(int64_t)) {
     if (!fn) return result;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        int64_t transformed = fn(val);
+        int64_t transformed = sp_call_unary_i64(reinterpret_cast<void*>(fn), val);
         sp_rt_array_set_i64(result, i, transformed);
     }
     return result;
@@ -2016,7 +2096,7 @@ void* sp_rt_array_filter(void* arr, int64_t (*predicate)(int64_t)) {
     int64_t match_count = 0;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        if (predicate && predicate(val)) {
+        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
             match_count++;
         }
     }
@@ -2024,7 +2104,7 @@ void* sp_rt_array_filter(void* arr, int64_t (*predicate)(int64_t)) {
     int64_t out_idx = 0;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        if (predicate && predicate(val)) {
+        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
             sp_rt_array_set_i64(result, out_idx++, val);
         }
     }
@@ -2037,7 +2117,7 @@ int64_t sp_rt_array_reduce(void* arr, int64_t (*fn)(int64_t, int64_t), int64_t i
     int64_t acc = initial;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        acc = fn ? fn(acc, val) : acc + val;
+        acc = sp_call_binary_i64(reinterpret_cast<void*>(fn), acc, val);
     }
     return acc;
 }
@@ -2049,7 +2129,7 @@ void* sp_rt_list_map(void* list, int64_t (*fn)(int64_t)) {
     if (!fn) return result;
     for (int64_t i = 0; i < sz; ++i) {
         int64_t val = sp_rt_list_get_i64(list, i);
-        sp_rt_list_push_i64(result, fn(val));
+        sp_rt_list_push_i64(result, sp_call_unary_i64(reinterpret_cast<void*>(fn), val));
     }
     return result;
 }
@@ -2060,7 +2140,7 @@ void* sp_rt_list_filter(void* list, int64_t (*predicate)(int64_t)) {
     void* result = sp_rt_list_alloc(sizeof(int64_t), sz);
     for (int64_t i = 0; i < sz; ++i) {
         int64_t val = sp_rt_list_get_i64(list, i);
-        if (predicate && predicate(val)) {
+        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
             sp_rt_list_push_i64(result, val);
         }
     }
@@ -2073,7 +2153,7 @@ int64_t sp_rt_list_reduce(void* list, int64_t (*fn)(int64_t, int64_t), int64_t i
     int64_t acc = initial;
     for (int64_t i = 0; i < sz; ++i) {
         int64_t val = sp_rt_list_get_i64(list, i);
-        acc = fn ? fn(acc, val) : acc + val;
+        acc = sp_call_binary_i64(reinterpret_cast<void*>(fn), acc, val);
     }
     return acc;
 }

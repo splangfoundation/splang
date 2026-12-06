@@ -174,3 +174,60 @@ TEST(RuntimeTest, MemoryArenaAllocationAndReset) {
 
     sp_rt_arena_destroy(arena);
 }
+
+static int g_closure_env_dtors = 0;
+static int64_t g_last_closure_env_value = 0;
+static void test_closure_env_dtor(void* env) {
+    g_closure_env_dtors++;
+    if (env) {
+        g_last_closure_env_value = *static_cast<int64_t*>(env);
+    }
+}
+
+static int64_t plain_add_ten(int64_t x) { return x + 10; }
+static int64_t closure_add_env(void* env, int64_t x) {
+    return *static_cast<int64_t*>(env) + x;
+}
+
+TEST(RuntimeTest, ClosureAllocationLifecycleAndHigherOrderDispatch) {
+    g_closure_env_dtors = 0;
+    g_last_closure_env_value = 0;
+    uint64_t initial_arc = sp_rt_mem_active_arc_objects();
+
+    // Plain function pointer must safely return false for sp_rt_is_closure
+    void* raw_fn = reinterpret_cast<void*>(&plain_add_ten);
+    EXPECT_FALSE(sp_rt_is_closure(raw_fn));
+    EXPECT_EQ(sp_rt_closure_fn(raw_fn), raw_fn);
+    EXPECT_EQ(sp_rt_closure_env(raw_fn), nullptr);
+
+    void* cl = sp_rt_closure_alloc(reinterpret_cast<void*>(&closure_add_env), sizeof(int64_t), test_closure_env_dtor);
+    ASSERT_NE(cl, nullptr);
+    EXPECT_TRUE(sp_rt_is_closure(cl));
+    EXPECT_EQ(sp_rt_closure_fn(cl), reinterpret_cast<void*>(&closure_add_env));
+    void* env = sp_rt_closure_env(cl);
+    ASSERT_NE(env, nullptr);
+    *static_cast<int64_t*>(env) = 42;
+    EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc + 1);
+
+    // Higher-order array map with closure
+    void* arr = sp_rt_array_alloc(3, sizeof(int64_t));
+    sp_rt_array_set_i64(arr, 0, 1);
+    sp_rt_array_set_i64(arr, 1, 2);
+    sp_rt_array_set_i64(arr, 2, 3);
+    void* mapped = sp_rt_array_map(arr, reinterpret_cast<int64_t (*)(int64_t)>(cl));
+    ASSERT_NE(mapped, nullptr);
+    EXPECT_EQ(sp_rt_array_get_i64(mapped, 0), 43);
+    EXPECT_EQ(sp_rt_array_get_i64(mapped, 1), 44);
+    EXPECT_EQ(sp_rt_array_get_i64(mapped, 2), 45);
+    sp_rt_free(arr);
+    sp_rt_free(mapped);
+
+    // Retain + release twice -> env destructor runs exactly once
+    sp_rt_retain(cl);
+    sp_rt_release(cl);
+    EXPECT_EQ(g_closure_env_dtors, 0);
+    sp_rt_release(cl);
+    EXPECT_EQ(g_closure_env_dtors, 1);
+    EXPECT_EQ(g_last_closure_env_value, 42);
+    EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc);
+}
