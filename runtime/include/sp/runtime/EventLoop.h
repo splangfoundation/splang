@@ -7,6 +7,10 @@
 
 #if defined(__linux__)
 #include <sys/epoll.h>
+#elif defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
 #endif
 
 namespace sp::rt::net {
@@ -62,6 +66,18 @@ public:
 #endif
     }
 
+    // True when this loop waits with native macOS kqueue.
+    bool usesKqueue() const {
+#if defined(__APPLE__)
+        return m_kqueueFd >= 0;
+#else
+        return false;
+#endif
+    }
+
+    size_t pollFdCacheCapacity() const { return m_pollfds.capacity(); }
+    bool isPollFdCacheDirty() const { return m_pollfdsDirty; }
+
     size_t getReadyCount() const { return m_readyEvents.size(); }
     const ReadyEvent& getReadyEvent(size_t index) const { return m_readyEvents[index]; }
     const std::vector<ReadyEvent>& getReadyEvents() const { return m_readyEvents; }
@@ -75,6 +91,10 @@ private:
 
     std::unordered_map<sp_socket_handle_t, WatchedSocket> m_watched;
     std::vector<ReadyEvent> m_readyEvents;
+    // Cached poll()/WSAPoll() descriptor buffer reused across ticks while
+    // m_pollfdsDirty is false, avoiding per-call heap allocations.
+    std::vector<struct pollfd> m_pollfds;
+    bool m_pollfdsDirty{true};
 
 #if defined(__linux__)
     // epoll instance for this loop (-1 = creation failed: use the poll()
@@ -83,6 +103,9 @@ private:
     // nothing per call.
     int m_epollFd{-1};
     std::vector<struct epoll_event> m_epollEvents;
+#elif defined(__APPLE__)
+    int m_kqueueFd{-1};
+    std::vector<struct kevent> m_kevents;
 #endif
 };
 

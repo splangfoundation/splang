@@ -9,6 +9,9 @@
 
 #if defined(__linux__)
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace sp::rt::net {
@@ -24,6 +27,40 @@ uint32_t toEpollEvents(int64_t events) {
     return ev;
 }
 } // namespace
+#elif defined(__APPLE__)
+namespace {
+bool updateKqueueSocket(int kq, sp_socket_handle_t fd,
+                        int64_t newEvents, bool hadOld, int64_t oldEvents) {
+    struct kevent changes[2];
+    int nchanges = 0;
+    if (newEvents & SP_EVENT_READ) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+    } else if (hadOld && (oldEvents & SP_EVENT_READ)) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    }
+    if (newEvents & SP_EVENT_WRITE) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+    } else if (hadOld && (oldEvents & SP_EVENT_WRITE)) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    }
+    if (nchanges == 0) return true;
+    return ::kevent(kq, changes, nchanges, nullptr, 0, nullptr) == 0;
+}
+
+void removeKqueueSocket(int kq, sp_socket_handle_t fd, int64_t oldEvents) {
+    struct kevent changes[2];
+    int nchanges = 0;
+    if (oldEvents & SP_EVENT_READ) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    }
+    if (oldEvents & SP_EVENT_WRITE) {
+        EV_SET(&changes[nchanges++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    }
+    if (nchanges > 0) {
+        ::kevent(kq, changes, nchanges, nullptr, 0, nullptr);
+    }
+}
+} // namespace
 #endif
 
 EventLoop::EventLoop() {
@@ -32,6 +69,11 @@ EventLoop::EventLoop() {
     // EPOLL_CLOEXEC: a child process exec'ing must not inherit the set.
     // On failure m_epollFd stays -1 and poll() uses the poll() path.
     m_epollFd = ::epoll_create1(EPOLL_CLOEXEC);
+#elif defined(__APPLE__)
+    m_kqueueFd = ::kqueue();
+    if (m_kqueueFd >= 0) {
+        ::fcntl(m_kqueueFd, F_SETFD, FD_CLOEXEC);
+    }
 #endif
 }
 
@@ -40,33 +82,44 @@ EventLoop::~EventLoop() {
     if (m_epollFd >= 0) ::close(m_epollFd);
     m_epollFd = -1;
     m_epollEvents.clear();
+#elif defined(__APPLE__)
+    if (m_kqueueFd >= 0) ::close(m_kqueueFd);
+    m_kqueueFd = -1;
+    m_kevents.clear();
 #endif
+    m_pollfds.clear();
     m_watched.clear();
     m_readyEvents.clear();
 }
 
 bool EventLoop::addSocket(sp_socket_handle_t sock, int64_t events, void* userData) {
     if (sock == SP_INVALID_SOCKET) return false;
-    bool existed = m_watched.find(sock) != m_watched.end();
+    auto prevIt = m_watched.find(sock);
+    bool existed = prevIt != m_watched.end();
+    int64_t oldEvents = existed ? prevIt->second.events : 0;
+    (void)existed;
+    (void)oldEvents;
     m_watched[sock] = WatchedSocket{sock, events, userData};
+    m_pollfdsDirty = true;
 #if defined(__linux__)
     if (m_epollFd >= 0) {
         struct epoll_event ev{};
         ev.events = toEpollEvents(events);
         ev.data.fd = sock;
-        // A re-add overwrites the old interest (same as the map overwrite
-        // above): MOD when the fd is already registered, ADD otherwise.
-        // ADD can still fail EEXIST if the fd number was recycled without
-        // a removeSocket; MOD is the correct recovery in that case.
         int op = existed ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
         if (::epoll_ctl(m_epollFd, op, sock, &ev) != 0) {
-            // ADD can fail EEXIST when the fd number was recycled without
-            // a removeSocket; MOD is the correct recovery in that case.
             if (op != EPOLL_CTL_ADD ||
                 ::epoll_ctl(m_epollFd, EPOLL_CTL_MOD, sock, &ev) != 0) {
                 m_watched.erase(sock);
                 return false;
             }
+        }
+    }
+#elif defined(__APPLE__)
+    if (m_kqueueFd >= 0) {
+        if (!updateKqueueSocket(m_kqueueFd, sock, events, existed, oldEvents)) {
+            m_watched.erase(sock);
+            return false;
         }
     }
 #endif
@@ -76,33 +129,42 @@ bool EventLoop::addSocket(sp_socket_handle_t sock, int64_t events, void* userDat
 bool EventLoop::modifySocket(sp_socket_handle_t sock, int64_t events) {
     auto it = m_watched.find(sock);
     if (it == m_watched.end()) return false;
+    int64_t oldEvents = it->second.events;
+    (void)oldEvents;
     it->second.events = events;
+    m_pollfdsDirty = true;
 #if defined(__linux__)
     if (m_epollFd >= 0) {
         struct epoll_event ev{};
         ev.events = toEpollEvents(events);
         ev.data.fd = sock;
-        // A MOD failure means the kernel no longer knows this fd (closed
-        // behind our back). The map keeps the new interest — the same
-        // intent the poll() path would record — but the call reports the
-        // failure instead of claiming the watch is live.
         if (::epoll_ctl(m_epollFd, EPOLL_CTL_MOD, sock, &ev) != 0) return false;
+    }
+#elif defined(__APPLE__)
+    if (m_kqueueFd >= 0) {
+        if (!updateKqueueSocket(m_kqueueFd, sock, events, true, oldEvents)) return false;
     }
 #endif
     return true;
 }
 
 bool EventLoop::removeSocket(sp_socket_handle_t sock) {
-    bool had = m_watched.erase(sock) > 0;
+    auto it = m_watched.find(sock);
+    if (it == m_watched.end()) return false;
+    int64_t oldEvents = it->second.events;
+    (void)oldEvents;
+    m_watched.erase(it);
+    m_pollfdsDirty = true;
 #if defined(__linux__)
-    if (had && m_epollFd >= 0) {
-        // DEL may fail ENOENT when the fd was already closed (closing a
-        // fd removes it from the epoll set automatically); the map erase
-        // above is the authoritative state, so the error is ignored.
+    if (m_epollFd >= 0) {
         ::epoll_ctl(m_epollFd, EPOLL_CTL_DEL, sock, nullptr);
     }
+#elif defined(__APPLE__)
+    if (m_kqueueFd >= 0) {
+        removeKqueueSocket(m_kqueueFd, sock, oldEvents);
+    }
 #endif
-    return had;
+    return true;
 }
 
 int64_t EventLoop::poll(int timeoutMs) {
@@ -111,17 +173,13 @@ int64_t EventLoop::poll(int timeoutMs) {
 
 #if defined(__linux__)
     if (m_epollFd >= 0) {
-        // The output buffer is a member: it grows with the watched set
-        // and is reused, so this path allocates nothing per call. At most
-        // one event per watched fd can be ready, so the watched count is
-        // the right maxevents.
         if (m_epollEvents.size() < m_watched.size()) {
             m_epollEvents.resize(m_watched.size());
         }
         int ret = ::epoll_wait(m_epollFd, m_epollEvents.data(),
                                static_cast<int>(m_watched.size()), timeoutMs);
         if (ret <= 0) {
-            return ret; // 0 for timeout, <0 for error (incl. EINTR)
+            return ret;
         }
         for (int i = 0; i < ret; ++i) {
             const struct epoll_event& ev = m_epollEvents[i];
@@ -130,9 +188,6 @@ int64_t EventLoop::poll(int timeoutMs) {
             int64_t revents = 0;
             if (ev.events & EPOLLIN) revents |= SP_EVENT_READ;
             if (ev.events & EPOLLOUT) revents |= SP_EVENT_WRITE;
-            // EPOLLERR/EPOLLHUP arrive together with EPOLLIN when data
-            // is still readable; reporting READ|ERROR matches poll()'s
-            // POLLIN|POLLHUP behaviour.
             if (ev.events & (EPOLLERR | EPOLLHUP)) revents |= SP_EVENT_ERROR;
             m_readyEvents.push_back(ReadyEvent{
                 it->first,
@@ -142,36 +197,84 @@ int64_t EventLoop::poll(int timeoutMs) {
         }
         return static_cast<int64_t>(m_readyEvents.size());
     }
+#elif defined(__APPLE__)
+    if (m_kqueueFd >= 0) {
+        const size_t cap = std::max<size_t>(m_watched.size() * 2, 16);
+        if (m_kevents.size() < cap) {
+            m_kevents.resize(cap);
+        }
+        struct timespec ts{};
+        struct timespec* tsPtr = nullptr;
+        if (timeoutMs >= 0) {
+            ts.tv_sec = timeoutMs / 1000;
+            ts.tv_nsec = static_cast<long>(timeoutMs % 1000) * 1000000L;
+            tsPtr = &ts;
+        }
+        int ret = ::kevent(m_kqueueFd, nullptr, 0, m_kevents.data(),
+                           static_cast<int>(m_kevents.size()), tsPtr);
+        if (ret <= 0) {
+            return ret;
+        }
+        std::unordered_map<sp_socket_handle_t, size_t> readyIndex;
+        for (int i = 0; i < ret; ++i) {
+            const struct kevent& ev = m_kevents[i];
+            auto fd = static_cast<sp_socket_handle_t>(ev.ident);
+            auto it = m_watched.find(fd);
+            if (it == m_watched.end()) continue;
+            int64_t revents = 0;
+            if (ev.filter == EVFILT_READ) revents |= SP_EVENT_READ;
+            if (ev.filter == EVFILT_WRITE) revents |= SP_EVENT_WRITE;
+            if (ev.flags & (EV_EOF | EV_ERROR)) revents |= SP_EVENT_ERROR;
+            auto idxIt = readyIndex.find(fd);
+            if (idxIt == readyIndex.end()) {
+                readyIndex.emplace(fd, m_readyEvents.size());
+                m_readyEvents.push_back(ReadyEvent{
+                    it->first,
+                    revents,
+                    it->second.userData
+                });
+            } else {
+                m_readyEvents[idxIt->second].events |= revents;
+            }
+        }
+        return static_cast<int64_t>(m_readyEvents.size());
+    }
 #endif
 
-    std::vector<struct pollfd> pollfds;
-    pollfds.reserve(m_watched.size());
-
-    for (const auto& [sock, info] : m_watched) {
-        struct pollfd pfd{};
-        pfd.fd = sock;
-        pfd.events = 0;
-        if (info.events & SP_EVENT_READ) {
-            pfd.events |= POLLIN;
+    if (m_pollfdsDirty || m_pollfds.size() != m_watched.size()) {
+        m_pollfds.clear();
+        m_pollfds.reserve(m_watched.size());
+        for (const auto& [sock, info] : m_watched) {
+            struct pollfd pfd{};
+            pfd.fd = sock;
+            pfd.events = 0;
+            if (info.events & SP_EVENT_READ) {
+                pfd.events |= POLLIN;
+            }
+            if (info.events & SP_EVENT_WRITE) {
+                pfd.events |= POLLOUT;
+            }
+            pfd.revents = 0;
+            m_pollfds.push_back(pfd);
         }
-        if (info.events & SP_EVENT_WRITE) {
-            pfd.events |= POLLOUT;
+        m_pollfdsDirty = false;
+    } else {
+        for (auto& pfd : m_pollfds) {
+            pfd.revents = 0;
         }
-        pfd.revents = 0;
-        pollfds.push_back(pfd);
     }
 
 #if defined(_WIN32)
-    int ret = WSAPoll(pollfds.data(), static_cast<ULONG>(pollfds.size()), timeoutMs);
+    int ret = WSAPoll(m_pollfds.data(), static_cast<ULONG>(m_pollfds.size()), timeoutMs);
 #else
-    int ret = ::poll(pollfds.data(), static_cast<nfds_t>(pollfds.size()), timeoutMs);
+    int ret = ::poll(m_pollfds.data(), static_cast<nfds_t>(m_pollfds.size()), timeoutMs);
 #endif
 
     if (ret <= 0) {
         return ret; // 0 for timeout, <0 for error
     }
 
-    for (const auto& pfd : pollfds) {
+    for (const auto& pfd : m_pollfds) {
         if (pfd.revents != 0) {
             auto it = m_watched.find(pfd.fd);
             if (it != m_watched.end()) {
