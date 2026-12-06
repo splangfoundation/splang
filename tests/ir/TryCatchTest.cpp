@@ -344,16 +344,26 @@ TEST(TryCatchTest, EmptyMapLiteralCompiles) {
     EXPECT_TRUE(hasInstruction(ir, "sp_rt_map_alloc"));
 }
 
-TEST(TryCatchTest, MapLiteralStringValueFailsLoudly) {
-    // The map runtime stores int64 values only; a string value has no
-    // representation and must fail loudly instead of being silently
-    // dropped or corrupted.
+TEST(TryCatchTest, MapLiteralRichTypesCompile) {
     const std::string source = R"(
+        class Entry {
+            int score;
+            Entry(int s) { this.score = s; }
+        }
         fn main() {
-            var m = {"a": "hello"};
-            println(m["a"]);
+            var sm = {"host": "localhost", "port": "8080"};
+            var fm = {"pi": 3.14159, "e": 2.71828};
+            var om = {"first": new Entry(42)};
+            println(sm["host"]);
+            println(fm["pi"]);
+            println(om["first"].score);
         }
     )";
     auto module = compileToIR(source);
-    EXPECT_EQ(module, nullptr);
+    ASSERT_NE(module, nullptr);
+    std::string ir = dumpIR(*module);
+    EXPECT_TRUE(hasInstruction(ir, "sp_rt_map_set_str"));
+    EXPECT_TRUE(hasInstruction(ir, "sp_rt_map_set_str_f64"));
+    EXPECT_TRUE(hasInstruction(ir, "sp_rt_map_get_str_f64"));
+    EXPECT_TRUE(hasInstruction(ir, "sp_rt_map_mark_ref_elements"));
 }

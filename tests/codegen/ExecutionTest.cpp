@@ -44,6 +44,9 @@ std::string runSPProgram(const std::string& source, const std::string& testName,
     // Pure-builtin modules (std.time, std.io, ...) are still skipped by the
     // loader itself, so existing builtin-only tests are unaffected.
     sema::ModuleLoader moduleLoader(diags);
+#ifdef SP_PROJECT_ROOT
+    moduleLoader.setStdlibPath(fs::path(SP_PROJECT_ROOT) / "stdlib");
+#endif
     // Phase 39 slice D: an import test can point the loader at a
     // directory holding a generated module file.
     if (!searchPath.empty()) moduleLoader.addSearchPath(searchPath);
@@ -3913,4 +3916,115 @@ TEST(ExecutionTest, TopLevelConstFromImport) {
     std::string output = runSPProgram(source, "exec_topconst_import", "", getOutputDir().string());
     EXPECT_NE(output.find("version 3"), std::string::npos) << output;
     EXPECT_NE(output.find("scale ok true"), std::string::npos) << output;
+}
+
+TEST(ExecutionTest, RichMapLiteralsStringFloatObjectZeroLeak) {
+    const std::string source = R"sp(
+        class Item {
+            public int id;
+            public string label;
+            Item(int id, string label) {
+                this.id = id;
+                this.label = label;
+            }
+        }
+
+        fn runRichMaps() {
+            var cfg = {"host": "localhost", "port": "8080"};
+            cfg["port"] = "9090";
+            println("host=" + cfg["host"]);
+            println("port=" + cfg.get("port"));
+            let ks = cfg.keys();
+            println("cfg_keys=" + ks.length);
+
+            var metrics = {"pi": 3.14, "half": 0.5};
+            metrics["pi"] = 6.28;
+            let mv = metrics["pi"] + metrics["half"];
+            println(mv > 6.77 && mv < 6.79);
+
+            var im = {1: 2.5, 2: 7.5};
+            let iv = im[1] + (im.get(2) ?? 0.0);
+            println(iv > 9.99 && iv < 10.01);
+
+            var objs = {"a": new Item(10, "ten"), "b": new Item(20, "twenty")};
+            objs["a"] = new Item(30, "thirty");
+            objs.remove("b");
+            println("item=" + objs["a"].id + ":" + objs["a"].label);
+            let vs = objs.values();
+            println("vals=" + vs.length);
+        }
+
+        fn main() {
+            let before = totalLiveObjects();
+            runRichMaps();
+            let after = totalLiveObjects();
+            println("delta=" + (after - before));
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_rich_maps_arc");
+    EXPECT_NE(output.find("host=localhost"), std::string::npos) << output;
+    EXPECT_NE(output.find("port=9090"), std::string::npos) << output;
+    EXPECT_NE(output.find("cfg_keys=2"), std::string::npos) << output;
+    EXPECT_NE(output.find("true\ntrue"), std::string::npos) << output;
+    EXPECT_NE(output.find("item=30:thirty"), std::string::npos) << output;
+    EXPECT_NE(output.find("vals=1"), std::string::npos) << output;
+    EXPECT_NE(output.find("delta=0"), std::string::npos) << output;
+}
+
+TEST(ExecutionTest, FunctionalCollectionsAndBuiltinsWithClosures) {
+    const std::string source = R"sp(
+        import std.collections;
+
+        fn main() {
+            let nums = [2, 4, 6, 8];
+            let limit = 5;
+            println("arr_any=" + nums.any((int x) => x > limit));
+            println("arr_all=" + nums.all((int x) => x % 2 == 0));
+            println("arr_find=" + nums.find((int x) => x > limit));
+
+            let lst = new ArrayList<int>();
+            lst.push(1);
+            lst.push(3);
+            lst.push(5);
+            lst.push(7);
+
+            let scale = 10;
+            let scaled = lst.map((int x) => x * scale);
+            println("al_map_1=" + scaled.get(1));
+
+            let oddHigh = lst.filter((int x) => x >= 3);
+            println("al_flt_sz=" + oddHigh.size());
+            println("al_red=" + oddHigh.reduce((int acc, int x) => acc + x, 0));
+            println("al_any=" + lst.any((int x) => x == 5));
+            println("al_all=" + lst.all((int x) => x > 0));
+            println("al_find=" + lst.find((int x) => x > 4));
+
+            let hm = new HashMap<string, int>();
+            hm.set("alpha", 10);
+            hm.set("beta", 20);
+            println("hm_def=" + hm.getOrDefault("gamma", 99));
+            println("hm_any=" + hm.any((string k, int v) => v > 15));
+            println("hm_all=" + hm.all((string k, int v) => v > 5));
+
+            var totals = [0];
+            hm.forEach((string k, int v) => { totals[0] = totals[0] + v; });
+            println("hm_total=" + totals[0]);
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_func_collections");
+    EXPECT_NE(output.find("arr_any=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("arr_all=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("arr_find=6"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_map_1=30"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_flt_sz=3"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_red=15"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_any=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_all=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("al_find=5"), std::string::npos) << output;
+    EXPECT_NE(output.find("hm_def=99"), std::string::npos) << output;
+    EXPECT_NE(output.find("hm_any=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("hm_all=true"), std::string::npos) << output;
+    EXPECT_NE(output.find("hm_total=30"), std::string::npos) << output;
 }
