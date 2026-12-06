@@ -82,6 +82,12 @@ module std.async;
 // something pumps, and a task whose body never returns never
 // completes.
 
+public enum AsyncError {
+    Timeout,
+    Cancelled,
+    InvalidTask
+}
+
 extern "C" {
     // Task combinators (runtime/src/net/NetBridge.cpp): `tasks` is the
     // SP array object (a Task<T>[] value) and `count` its element
@@ -99,6 +105,16 @@ extern "C" {
     fn sp_rt_async_task_race_i64(Task<int>[] tasks, int64 count) -> Task<int>;
     fn sp_rt_async_task_race_str(Task<string>[] tasks, int64 count) -> Task<string>;
     fn sp_rt_async_task_race_dbl(Task<double>[] tasks, int64 count) -> Task<double>;
+    fn sp_rt_async_task_race_void(Task<void>[] tasks, int64 count) -> Task<void>;
+    fn sp_rt_async_task_race_cancel_i64(Task<int>[] tasks, int64 count) -> Task<int>;
+    fn sp_rt_async_task_race_cancel_str(Task<string>[] tasks, int64 count) -> Task<string>;
+    fn sp_rt_async_task_race_cancel_dbl(Task<double>[] tasks, int64 count) -> Task<double>;
+    fn sp_rt_async_task_race_cancel_void(Task<void>[] tasks, int64 count) -> Task<void>;
+    fn sp_rt_async_task_timeout_i64(Task<int> task, int64 timeoutMs) -> Task<int>;
+    fn sp_rt_async_task_timeout_str(Task<string> task, int64 timeoutMs) -> Task<int>;
+    fn sp_rt_async_task_timeout_dbl(Task<double> task, int64 timeoutMs) -> Task<int>;
+    fn sp_rt_async_task_timeout_bool(Task<bool> task, int64 timeoutMs) -> Task<int>;
+    fn sp_rt_async_task_timeout_void(Task<void> task, int64 timeoutMs) -> Task<int>;
 }
 
 // Sleep without blocking the loop: yields for `ms`, then continues.
@@ -180,5 +196,129 @@ public class Async {
     public static async fn allVoid(Task<void>[] tasks) {
         var t = sp_rt_async_task_all_void(tasks, tasks.length);
         await t;
+    }
+
+    // Structured concurrency aliases for all*/race*.
+    public static async fn joinAllInt(Task<int>[] tasks) -> int[] {
+        var t = sp_rt_async_task_all_i64(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn joinAllString(Task<string>[] tasks) -> string[] {
+        var t = sp_rt_async_task_all_str(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn joinAllDouble(Task<double>[] tasks) -> double[] {
+        var t = sp_rt_async_task_all_dbl(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn joinAllVoid(Task<void>[] tasks) {
+        var t = sp_rt_async_task_all_void(tasks, tasks.length);
+        await t;
+    }
+
+    public static async fn raceVoid(Task<void>[] tasks) {
+        var t = sp_rt_async_task_race_void(tasks, tasks.length);
+        await t;
+    }
+
+    // Return the first settled result and cancel all losing tasks.
+    public static async fn raceCancelInt(Task<int>[] tasks) -> int {
+        var t = sp_rt_async_task_race_cancel_i64(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn raceCancelString(Task<string>[] tasks) -> string {
+        var t = sp_rt_async_task_race_cancel_str(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn raceCancelDouble(Task<double>[] tasks) -> double {
+        var t = sp_rt_async_task_race_cancel_dbl(tasks, tasks.length);
+        return await t;
+    }
+
+    public static async fn raceCancelVoid(Task<void>[] tasks) {
+        var t = sp_rt_async_task_race_cancel_void(tasks, tasks.length);
+        await t;
+    }
+
+    // Deadline-enforced await combinators returning Result<T, AsyncError>.
+    // Status codes from sp_rt_async_task_timeout_*: 0=ok, 1=cancelled, 2=timeout, 3=invalid.
+    public static async fn timeoutInt(Task<int> task, int timeoutMs) -> Result<int, AsyncError> {
+        var status = await sp_rt_async_task_timeout_i64(task, timeoutMs);
+        if (status == 0) {
+            var val = await task;
+            return Result.Ok(val);
+        }
+        if (status == 1) {
+            return Result.Err(AsyncError.Cancelled);
+        }
+        if (status == 2) {
+            return Result.Err(AsyncError.Timeout);
+        }
+        return Result.Err(AsyncError.InvalidTask);
+    }
+
+    public static async fn timeoutString(Task<string> task, int timeoutMs) -> Result<string, AsyncError> {
+        var status = await sp_rt_async_task_timeout_str(task, timeoutMs);
+        if (status == 0) {
+            var val = await task;
+            return Result.Ok(val);
+        }
+        if (status == 1) {
+            return Result.Err(AsyncError.Cancelled);
+        }
+        if (status == 2) {
+            return Result.Err(AsyncError.Timeout);
+        }
+        return Result.Err(AsyncError.InvalidTask);
+    }
+
+    public static async fn timeoutDouble(Task<double> task, int timeoutMs) -> Result<double, AsyncError> {
+        var status = await sp_rt_async_task_timeout_dbl(task, timeoutMs);
+        if (status == 0) {
+            var val = await task;
+            return Result.Ok(val);
+        }
+        if (status == 1) {
+            return Result.Err(AsyncError.Cancelled);
+        }
+        if (status == 2) {
+            return Result.Err(AsyncError.Timeout);
+        }
+        return Result.Err(AsyncError.InvalidTask);
+    }
+
+    public static async fn timeoutBool(Task<bool> task, int timeoutMs) -> Result<bool, AsyncError> {
+        var status = await sp_rt_async_task_timeout_bool(task, timeoutMs);
+        if (status == 0) {
+            var val = await task;
+            return Result.Ok(val);
+        }
+        if (status == 1) {
+            return Result.Err(AsyncError.Cancelled);
+        }
+        if (status == 2) {
+            return Result.Err(AsyncError.Timeout);
+        }
+        return Result.Err(AsyncError.InvalidTask);
+    }
+
+    public static async fn timeoutVoid(Task<void> task, int timeoutMs) -> Result<bool, AsyncError> {
+        var status = await sp_rt_async_task_timeout_void(task, timeoutMs);
+        if (status == 0) {
+            await task;
+            return Result.Ok(true);
+        }
+        if (status == 1) {
+            return Result.Err(AsyncError.Cancelled);
+        }
+        if (status == 2) {
+            return Result.Err(AsyncError.Timeout);
+        }
+        return Result.Err(AsyncError.InvalidTask);
     }
 }

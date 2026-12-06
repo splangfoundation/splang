@@ -509,6 +509,15 @@ extern "C" {
     void*       sp_rt_async_task_race_str(void* tasks, int64_t count);
     void*       sp_rt_async_task_race_dbl(void* tasks, int64_t count);
     void*       sp_rt_async_task_race_void(void* tasks, int64_t count);
+    void*       sp_rt_async_task_race_cancel_i64(void* tasks, int64_t count);
+    void*       sp_rt_async_task_race_cancel_str(void* tasks, int64_t count);
+    void*       sp_rt_async_task_race_cancel_dbl(void* tasks, int64_t count);
+    void*       sp_rt_async_task_race_cancel_void(void* tasks, int64_t count);
+    void*       sp_rt_async_task_timeout_i64(void* task, int64_t timeout_ms);
+    void*       sp_rt_async_task_timeout_str(void* task, int64_t timeout_ms);
+    void*       sp_rt_async_task_timeout_dbl(void* task, int64_t timeout_ms);
+    void*       sp_rt_async_task_timeout_bool(void* task, int64_t timeout_ms);
+    void*       sp_rt_async_task_timeout_void(void* task, int64_t timeout_ms);
     // Drain timers/queued tasks only (registered sockets do NOT keep the
     // drain going): the end-of-main pump for fire-and-forget tasks.
     void        sp_rt_async_scheduler_run_tasks_until_idle(void* sched);

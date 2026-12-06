@@ -268,6 +268,13 @@ void* awaitTaskPtr(Scheduler& sched, Task& task);
 // ---------------------------------------------------------------------------
 enum class TaskPayload { Int, Str, Dbl, Void };
 TaskPtr allTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayload kind);
-TaskPtr raceTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayload kind);
+TaskPtr raceTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayload kind,
+                  bool cancelLosers = false);
+// Watch `task` against a millisecond deadline on `sched`. Completes with:
+//   0 = task finished before deadline
+//   1 = task was cancelled before finishing
+//   2 = deadline expired (also cancels `task`)
+//   3 = null/invalid task handle
+TaskPtr raceTimeoutStatusTask(Scheduler& sched, const TaskPtr& task, int64_t timeoutMs);
 
 } // namespace sp::rt::async

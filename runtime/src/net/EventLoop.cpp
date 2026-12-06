@@ -2,6 +2,7 @@
 #include "sp/runtime/Async.h"
 #include "sp/runtime/Runtime.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <thread>
 #include <utility>
@@ -786,6 +787,8 @@ struct CombinatorState {
     bool anyCancelled{false};
     // race(): first finisher wins; later finishers are ignored.
     bool settled{false};
+    bool cancelLosers{false};
+    std::vector<TaskPtr> inputs;
 };
 
 void completeAllResult(const std::shared_ptr<CombinatorState>& st) {
@@ -909,35 +912,107 @@ TaskPtr allTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayloa
     return result;
 }
 
-TaskPtr raceTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayload kind) {
+TaskPtr raceTasks(Scheduler& sched, const std::vector<TaskPtr>& tasks, TaskPayload kind,
+                  bool cancelLosers) {
     (void)sched; // race() is driven by the inputs' own completions.
     auto result = std::make_shared<Task>();
     auto st = std::make_shared<CombinatorState>();
     st->result = result;
     st->kind = kind;
+    st->cancelLosers = cancelLosers;
+    if (cancelLosers) {
+        st->inputs = tasks;
+    }
     if (tasks.empty()) {
         // No winner can ever arrive: complete cancelled so an await
         // returns promptly with the default value instead of hanging.
         result->cancel();
         return result;
     }
-    for (const auto& input : tasks) {
+    for (size_t idx = 0; idx < tasks.size(); ++idx) {
+        const auto& input = tasks[idx];
         if (!input) {
             // A null handle counts as a cancelled finisher.
-            std::lock_guard<std::mutex> lock(st->mtx);
-            if (!st->settled) {
-                st->settled = true;
+            bool isWinner = false;
+            {
+                std::lock_guard<std::mutex> lock(st->mtx);
+                if (!st->settled) {
+                    st->settled = true;
+                    isWinner = true;
+                }
+            }
+            if (isWinner) {
+                if (st->cancelLosers) {
+                    for (size_t j = 0; j < st->inputs.size(); ++j) {
+                        if (j != idx && st->inputs[j]) st->inputs[j]->cancel();
+                    }
+                }
                 st->result->cancel();
             }
             continue;
         }
-        input->onComplete([st](Task& t) {
+        input->onComplete([st, idx](Task& t) {
+            bool isWinner = false;
+            {
+                std::lock_guard<std::mutex> lock(st->mtx);
+                if (!st->settled) {
+                    st->settled = true;
+                    isWinner = true;
+                }
+            }
+            if (!isWinner) return;
+            if (st->cancelLosers) {
+                for (size_t j = 0; j < st->inputs.size(); ++j) {
+                    if (j != idx && st->inputs[j]) st->inputs[j]->cancel();
+                }
+            }
             std::lock_guard<std::mutex> lock(st->mtx);
-            if (st->settled) return;
-            st->settled = true;
             completeRaceResult(st, t);
         });
     }
+    return result;
+}
+
+TaskPtr raceTimeoutStatusTask(Scheduler& sched, const TaskPtr& task, int64_t timeoutMs) {
+    auto result = std::make_shared<Task>();
+    if (!task) {
+        result->complete(3); // InvalidTask
+        return result;
+    }
+    if (task->isReady()) {
+        result->complete(task->wasCancelled() ? 1 : 0);
+        return result;
+    }
+    if (timeoutMs <= 0) {
+        task->cancel();
+        result->complete(2); // Timeout
+        return result;
+    }
+    auto settled = std::make_shared<std::atomic<bool>>(false);
+    std::weak_ptr<Task> weakRes = result;
+    std::weak_ptr<Task> weakTarget = task;
+    uint64_t timerId = sched.scheduleAfter(timeoutMs, [weakRes, weakTarget, settled]() {
+        if (settled->exchange(true)) return;
+        if (auto target = weakTarget.lock()) {
+            target->cancel();
+        }
+        if (auto res = weakRes.lock()) {
+            res->complete(2);
+        }
+    });
+    result->onComplete([&sched, timerId, settled](Task& r) {
+        if (r.wasCancelled()) {
+            settled->store(true);
+            sched.cancel(timerId);
+        }
+    });
+    task->onComplete([&sched, weakRes, timerId, settled](Task& t) {
+        if (settled->exchange(true)) return;
+        sched.cancel(timerId);
+        if (auto res = weakRes.lock()) {
+            res->complete(t.wasCancelled() ? 1 : 0);
+        }
+    });
     return result;
 }
 

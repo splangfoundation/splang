@@ -517,6 +517,54 @@ void* sp_rt_async_task_race_void(void* tasks, int64_t count) {
         readTaskHandles(::sp_rt_array_data(tasks), count), sp::rt::async::TaskPayload::Void)};
 }
 
+void* sp_rt_async_task_race_cancel_i64(void* tasks, int64_t count) {
+    return new AsyncTaskBox{sp::rt::async::raceTasks(sp::rt::async::defaultScheduler(),
+        readTaskHandles(::sp_rt_array_data(tasks), count), sp::rt::async::TaskPayload::Int, true)};
+}
+
+void* sp_rt_async_task_race_cancel_str(void* tasks, int64_t count) {
+    return new AsyncTaskBox{sp::rt::async::raceTasks(sp::rt::async::defaultScheduler(),
+        readTaskHandles(::sp_rt_array_data(tasks), count), sp::rt::async::TaskPayload::Str, true)};
+}
+
+void* sp_rt_async_task_race_cancel_dbl(void* tasks, int64_t count) {
+    return new AsyncTaskBox{sp::rt::async::raceTasks(sp::rt::async::defaultScheduler(),
+        readTaskHandles(::sp_rt_array_data(tasks), count), sp::rt::async::TaskPayload::Dbl, true)};
+}
+
+void* sp_rt_async_task_race_cancel_void(void* tasks, int64_t count) {
+    return new AsyncTaskBox{sp::rt::async::raceTasks(sp::rt::async::defaultScheduler(),
+        readTaskHandles(::sp_rt_array_data(tasks), count), sp::rt::async::TaskPayload::Void, true)};
+}
+
+namespace {
+void* makeTimeoutWatcher(void* task, int64_t timeoutMs) {
+    auto target = task ? static_cast<AsyncTaskBox*>(task)->task : nullptr;
+    return new AsyncTaskBox{sp::rt::async::raceTimeoutStatusTask(
+        sp::rt::async::defaultScheduler(), target, timeoutMs)};
+}
+} // namespace
+
+void* sp_rt_async_task_timeout_i64(void* task, int64_t timeout_ms) {
+    return makeTimeoutWatcher(task, timeout_ms);
+}
+
+void* sp_rt_async_task_timeout_str(void* task, int64_t timeout_ms) {
+    return makeTimeoutWatcher(task, timeout_ms);
+}
+
+void* sp_rt_async_task_timeout_dbl(void* task, int64_t timeout_ms) {
+    return makeTimeoutWatcher(task, timeout_ms);
+}
+
+void* sp_rt_async_task_timeout_bool(void* task, int64_t timeout_ms) {
+    return makeTimeoutWatcher(task, timeout_ms);
+}
+
+void* sp_rt_async_task_timeout_void(void* task, int64_t timeout_ms) {
+    return makeTimeoutWatcher(task, timeout_ms);
+}
+
 const char* sp_rt_async_task_await_str(void* sched, void* task) {
     if (!task) return alloc_str("");
     auto* box = static_cast<AsyncTaskBox*>(task);

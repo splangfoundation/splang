@@ -960,6 +960,33 @@ void IRModule::initRuntimeDeclarations() {
     createFunction("sp_rt_async_task_race_void", IRType::getPointer(),
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "tasks", 0),
                     std::make_shared<ParameterValue>(IRType::getInt64(), "count", 1)}, true);
+    createFunction("sp_rt_async_task_race_cancel_i64", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "tasks", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "count", 1)}, true);
+    createFunction("sp_rt_async_task_race_cancel_str", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "tasks", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "count", 1)}, true);
+    createFunction("sp_rt_async_task_race_cancel_dbl", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "tasks", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "count", 1)}, true);
+    createFunction("sp_rt_async_task_race_cancel_void", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "tasks", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "count", 1)}, true);
+    createFunction("sp_rt_async_task_timeout_i64", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "timeout_ms", 1)}, true);
+    createFunction("sp_rt_async_task_timeout_str", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "timeout_ms", 1)}, true);
+    createFunction("sp_rt_async_task_timeout_dbl", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "timeout_ms", 1)}, true);
+    createFunction("sp_rt_async_task_timeout_bool", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "timeout_ms", 1)}, true);
+    createFunction("sp_rt_async_task_timeout_void", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "timeout_ms", 1)}, true);
     createFunction("sp_rt_async_task_is_ready", IRType::getInt1(),
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "task", 0)}, true);
     createFunction("sp_rt_async_task_cancel", IRType::getInt1(),
