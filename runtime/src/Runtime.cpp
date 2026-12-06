@@ -983,6 +983,13 @@ void sp_rt_mem_get_stats(SPMemoryStats* out_stats) {
     *out_stats = sp_rt_memory_stats();
 }
 
+void* sp_rt_mem_stats_snapshot() {
+    auto* obj = static_cast<SPMemoryStats*>(sp_rt_arc_alloc(sizeof(SPMemoryStats), nullptr));
+    if (!obj) return nullptr;
+    *obj = sp_rt_memory_stats();
+    return obj;
+}
+
 uint64_t sp_rt_mem_live_allocations() {
     return g_live_allocations.load(std::memory_order_relaxed);
 }

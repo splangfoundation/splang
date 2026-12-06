@@ -117,6 +117,7 @@ extern "C" {
 
     SPMemoryStats sp_rt_memory_stats();
     void          sp_rt_mem_get_stats(SPMemoryStats* out_stats);
+    void*         sp_rt_mem_stats_snapshot();
     uint64_t      sp_rt_mem_live_allocations();
     uint64_t      sp_rt_mem_total_allocations();
     uint64_t      sp_rt_mem_total_frees();

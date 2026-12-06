@@ -11176,6 +11176,14 @@ void IRBuilder::visit(const ast::CallExpr& node) {
         m_lastExprType = IRType::getInt64();
         return;
     }
+    if (calleeName == "stats") {
+        std::string reg = m_currentFunction->nextTempName("mem_stats");
+        auto callInst = std::make_shared<CallInst>(IRType::getPointer(), "sp_rt_mem_stats_snapshot", std::vector<IRValuePtr>{}, reg);
+        m_currentBlock->addInstruction(callInst);
+        m_lastExprValue = callInst;
+        m_lastExprType = IRType::getPointer();
+        return;
+    }
 
 
     // Check if callee is a local variable holding a function pointer or closure

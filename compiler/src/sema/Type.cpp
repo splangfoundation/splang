@@ -567,9 +567,19 @@ TypeContext::TypeContext() {
     arenaCls->addMethod({"destroy", getFunctionType({}, m_voidType), "public", false, false, false});
     arenaCls->addMethod({"allocatedBytes", getFunctionType({}, m_int32Type), "public", false, false, false});
 
+    auto memStatsCls = createClassType("MemoryStats");
+    memStatsCls->addField({"liveAllocations", m_int64Type, "public", false, false});
+    memStatsCls->addField({"totalAllocations", m_int64Type, "public", false, false});
+    memStatsCls->addField({"totalFrees", m_int64Type, "public", false, false});
+    memStatsCls->addField({"liveBytes", m_int64Type, "public", false, false});
+    memStatsCls->addField({"peakBytes", m_int64Type, "public", false, false});
+    memStatsCls->addField({"arcRetains", m_int64Type, "public", false, false});
+    memStatsCls->addField({"arcReleases", m_int64Type, "public", false, false});
+
     auto memCls = createClassType("Mem");
     memCls->addMethod({"totalAllocatedBytes", getFunctionType({}, m_int32Type), "public", true, false, false});
     memCls->addMethod({"totalLiveObjects", getFunctionType({}, m_int32Type), "public", true, false, false});
+    memCls->addMethod({"stats", getFunctionType({}, memStatsCls), "public", true, false, false});
 
     // Built-in Result<T, E> template enum
     auto resultEnum = createEnumType("Result");

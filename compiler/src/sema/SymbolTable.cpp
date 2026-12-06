@@ -425,6 +425,9 @@ void SymbolTable::initBuiltins(TypeContext& typeCtx) {
     // Built-in memory and arena functions (std.mem)
     define(std::make_shared<FunctionSymbol>("totalAllocatedBytes", typeCtx.getFunctionType({}, typeCtx.getInt()), builtinLoc));
     define(std::make_shared<FunctionSymbol>("totalLiveObjects", typeCtx.getFunctionType({}, typeCtx.getInt()), builtinLoc));
+    if (auto memStatsT = typeCtx.resolveType("MemoryStats")) {
+        define(std::make_shared<FunctionSymbol>("stats", typeCtx.getFunctionType({}, memStatsT), builtinLoc));
+    }
 
     // Built-in concurrency functions (std.sync)
     define(std::make_shared<FunctionSymbol>("threadSpawn", typeCtx.getFunctionType({typeCtx.getInt(), typeCtx.getInt()}, typeCtx.getInt()), builtinLoc));

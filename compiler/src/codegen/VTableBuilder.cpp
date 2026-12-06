@@ -293,6 +293,30 @@ std::vector<uint32_t> VTableBuilder::interfaceSlotsForMethod(
 }
 
 void VTableBuilder::buildProgramLayouts(const ast::Program& program, ir::IRModule& irModule) {
+    // Built-in std.mem.MemoryStats record layout matching C ABI SPMemoryStats
+    {
+        ClassLayout msLayout;
+        msLayout.name = "MemoryStats";
+        msLayout.hasVTable = false;
+        const char* fieldNames[] = {
+            "liveAllocations", "totalAllocations", "totalFrees",
+            "liveBytes", "peakBytes", "arcRetains", "arcReleases"
+        };
+        std::vector<ir::IRTypePtr> elementTypes;
+        elementTypes.reserve(7);
+        for (uint32_t idx = 0; idx < 7; ++idx) {
+            msLayout.fieldIndexMap[fieldNames[idx]] = idx;
+            msLayout.fields.push_back(FieldLayoutInfo{
+                fieldNames[idx], "int", ir::IRType::getInt64(), idx, "MemoryStats", false
+            });
+            elementTypes.push_back(ir::IRType::getInt64());
+        }
+        msLayout.objectSize = 7 * 8;
+        msLayout.structType = ir::IRType::getStruct("class.MemoryStats", elementTypes);
+        irModule.addStructType("class.MemoryStats", elementTypes);
+        m_layouts["MemoryStats"] = std::move(msLayout);
+    }
+
     // 0. Global interface-slot table first: every class layout starts
     // with this region, and every interface gets a layout over it.
     buildInterfaceSlots();

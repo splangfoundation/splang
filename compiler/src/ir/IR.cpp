@@ -637,6 +637,7 @@ void IRModule::initRuntimeDeclarations() {
     createFunction("sp_rt_mem_peak_bytes", IRType::getInt64(), {}, true);
     createFunction("sp_rt_mem_arc_retains", IRType::getInt64(), {}, true);
     createFunction("sp_rt_mem_arc_releases", IRType::getInt64(), {}, true);
+    createFunction("sp_rt_mem_stats_snapshot", IRType::getPointer(), {}, true);
 
     // ptr sp_rt_str_concat(ptr, ptr)
     createFunction("sp_rt_str_concat", IRType::getPointer(IRType::getInt8()),
