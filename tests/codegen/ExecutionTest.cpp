@@ -4307,3 +4307,87 @@ TEST(ExecutionTest, StdMemStatsTelemetryEndToEnd) {
     EXPECT_NE(output.find("alloc_grew=true"), std::string::npos) << output;
     EXPECT_NE(output.find("held_v=99"), std::string::npos) << output;
 }
+
+TEST(ExecutionTest, FfiAddressOfGlobalMutatesGlobalAndStaticEndToEnd) {
+    const std::string source = R"sp(
+        var G_COUNTER: int = 10;
+
+        class StaticBox {
+            public static int val = 1;
+        }
+
+        unsafe fn bumpThroughPtr(p: ptr<int>) {
+            *p = *p + 5;
+        }
+
+        fn main() {
+            unsafe {
+                let p = &G_COUNTER;
+                *p = *p + 15;
+                G_COUNTER++;
+                bumpThroughPtr(&G_COUNTER);
+
+                let sp = &StaticBox.val;
+                *sp = 77;
+            }
+            println("g=" + G_COUNTER);
+            println("s=" + StaticBox.val);
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_ffi_addr_global");
+    EXPECT_NE(output.find("g=31"), std::string::npos) << output;
+    EXPECT_NE(output.find("s=77"), std::string::npos) << output;
+}
+
+TEST(ExecutionTest, FfiLibcQsortWithSpFreeFnAndNonCapturingLambdaCallbacks) {
+    const std::string source = R"sp(
+        extern "C" {
+            fn sp_rt_alloc(size: int64) -> ptr;
+            fn sp_rt_free(p: ptr);
+            fn qsort(base: ptr, nmemb: int64, size: int64, compar: ptr);
+        }
+
+        unsafe fn cmpAsc(a: ptr<int64>, b: ptr<int64>) -> int32 {
+            let va: int64 = *a;
+            let vb: int64 = *b;
+            if (va < vb) { return -1; }
+            if (va > vb) { return 1; }
+            return 0;
+        }
+
+        fn main() {
+            unsafe {
+                let buf: ptr<int64> = sp_rt_alloc(32);
+                buf[0] = 40;
+                buf[1] = 10;
+                buf[2] = 30;
+                buf[3] = 20;
+
+                qsort(buf, 4, 8, cmpAsc);
+                println("asc=" + buf[0] + "," + buf[1] + "," + buf[2] + "," + buf[3]);
+
+                let descCb = (ptr a, ptr b) => {
+                    unsafe {
+                        let pa: ptr<int64> = a;
+                        let pb: ptr<int64> = b;
+                        let va: int64 = *pa;
+                        let vb: int64 = *pb;
+                        if (va > vb) { let r: int32 = -1; return r; }
+                        if (va < vb) { let r: int32 = 1; return r; }
+                        let z: int32 = 0;
+                        return z;
+                    }
+                };
+                qsort(buf, 4, 8, descCb);
+                println("desc=" + buf[0] + "," + buf[1] + "," + buf[2] + "," + buf[3]);
+
+                sp_rt_free(buf);
+            }
+        }
+    )sp";
+
+    std::string output = runSPProgram(source, "exec_ffi_qsort_cb");
+    EXPECT_NE(output.find("asc=10,20,30,40"), std::string::npos) << output;
+    EXPECT_NE(output.find("desc=40,30,20,10"), std::string::npos) << output;
+}

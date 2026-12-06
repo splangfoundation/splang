@@ -167,3 +167,73 @@ TEST(ExternStructIRTest, PlainSPFunctionStillPassesStructByPointer) {
     // And its declaration is NOT a struct-typed one.
     EXPECT_FALSE(has(ir, "define i64 @takePoint(%struct.MiniPoint)"));
 }
+
+TEST(ExternStructIRTest, AddressOfGlobalAndExternCGlobalEmitsDirectGlobalPtr) {
+    const std::string src = R"(
+        var G_COUNT: int = 10;
+
+        class Holder {
+            public static int sVal = 5;
+        }
+
+        extern "C" {
+            var ext_c_global: int32;
+            fn consume_ptr(p: ptr);
+        }
+
+        fn testGlobals() {
+            unsafe {
+                consume_ptr(&G_COUNT);
+                consume_ptr(&Holder.sVal);
+                consume_ptr(&ext_c_global);
+            }
+        }
+
+        fn main() {
+            testGlobals();
+        }
+    )";
+    auto module = compileToIR(src);
+    ASSERT_NE(module, nullptr);
+    std::string ir = dumpIR(*module);
+
+    EXPECT_TRUE(has(ir, "@ext_c_global = external global i32")) << ir;
+    EXPECT_TRUE(has(ir, "call void @consume_ptr(ptr @__sp_global_G_COUNT)")) << ir;
+    EXPECT_TRUE(has(ir, "call void @consume_ptr(ptr @Holder_sVal)")) << ir;
+    EXPECT_TRUE(has(ir, "call void @consume_ptr(ptr @ext_c_global)")) << ir;
+}
+
+TEST(ExternStructIRTest, NonCapturingCallbackAndCapturingRejectIR) {
+    const std::string okSrc = R"(
+        extern "C" {
+            fn c_sort(base: ptr, n: int64, sz: int64, cmp: ptr);
+        }
+
+        fn cmpAsc(a: ptr, b: ptr) -> int32 {
+            return 0;
+        }
+
+        fn main() {
+            c_sort(null, 0, 8, cmpAsc);
+            c_sort(null, 0, 8, (ptr x, ptr y) => 0);
+        }
+    )";
+    auto okMod = compileToIR(okSrc);
+    ASSERT_NE(okMod, nullptr);
+    std::string okIr = dumpIR(*okMod);
+    EXPECT_TRUE(has(okIr, "ptr @cmpAsc")) << okIr;
+    EXPECT_TRUE(has(okIr, "ptr @__sp_lambda_")) << okIr;
+
+    const std::string badSrc = R"(
+        extern "C" {
+            fn c_sort(base: ptr, n: int64, sz: int64, cmp: ptr);
+        }
+
+        fn main() {
+            let offset: int = 3;
+            c_sort(null, 0, 8, (ptr x, ptr y) => offset);
+        }
+    )";
+    auto badMod = compileToIR(badSrc);
+    EXPECT_EQ(badMod, nullptr);
+}
