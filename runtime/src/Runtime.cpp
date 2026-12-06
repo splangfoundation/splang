@@ -1613,6 +1613,105 @@ bool sp_rt_map_is_empty(void* map) {
     return (impl->str_count + impl->int_count) == 0;
 }
 
+void sp_rt_map_set_str_f64(void* map, const char* key, double val) {
+    int64_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(double));
+    sp_rt_map_set_str(map, key, bits);
+}
+
+double sp_rt_map_get_str_f64(void* map, const char* key) {
+    if (!map || !key) return 0.0;
+    if (!sp_rt_map_contains_str(map, key)) return 0.0;
+    int64_t bits = sp_rt_map_get_str(map, key);
+    double val = 0.0;
+    std::memcpy(&val, &bits, sizeof(double));
+    return val;
+}
+
+void sp_rt_map_set_str_obj(void* map, const char* key, void* val) {
+    if (!map) sp_rt_panic("NullPointerException: map is null");
+    auto* impl = static_cast<SPMapImpl*>(map);
+    impl->elements_are_refs = true;
+    sp_rt_retain(val);
+    sp_rt_map_set_str(map, key, reinterpret_cast<int64_t>(val));
+}
+
+void* sp_rt_map_get_str_obj(void* map, const char* key) {
+    return reinterpret_cast<void*>(sp_rt_map_get_str(map, key));
+}
+
+void sp_rt_map_set_i64_f64(void* map, int64_t key, double val) {
+    int64_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(double));
+    sp_rt_map_set_i64(map, key, bits);
+}
+
+double sp_rt_map_get_i64_f64(void* map, int64_t key) {
+    if (!map) return 0.0;
+    if (!sp_rt_map_contains_i64(map, key)) return 0.0;
+    int64_t bits = sp_rt_map_get_i64(map, key);
+    double val = 0.0;
+    std::memcpy(&val, &bits, sizeof(double));
+    return val;
+}
+
+void sp_rt_map_set_i64_obj(void* map, int64_t key, void* val) {
+    if (!map) sp_rt_panic("NullPointerException: map is null");
+    auto* impl = static_cast<SPMapImpl*>(map);
+    impl->elements_are_refs = true;
+    sp_rt_retain(val);
+    sp_rt_map_set_i64(map, key, reinterpret_cast<int64_t>(val));
+}
+
+void* sp_rt_map_get_i64_obj(void* map, int64_t key) {
+    return reinterpret_cast<void*>(sp_rt_map_get_i64(map, key));
+}
+
+void* sp_rt_map_keys(void* map) {
+    if (!map) return sp_rt_array_alloc(0, sizeof(int64_t));
+    auto* impl = static_cast<SPMapImpl*>(map);
+    int64_t total = impl->str_count + impl->int_count;
+    void* arr = sp_rt_array_alloc(total, sizeof(int64_t));
+    int64_t idx = 0;
+    for (int64_t i = 0; i < impl->str_capacity; ++i) {
+        if (impl->str_entries[i].occupied) {
+            sp_rt_array_set_i64(arr, idx++, reinterpret_cast<int64_t>(impl->str_entries[i].key));
+        }
+    }
+    for (int64_t i = 0; i < impl->int_capacity; ++i) {
+        if (impl->int_entries[i].occupied) {
+            sp_rt_array_set_i64(arr, idx++, impl->int_entries[i].key);
+        }
+    }
+    return arr;
+}
+
+void* sp_rt_map_values(void* map) {
+    if (!map) return sp_rt_array_alloc(0, sizeof(int64_t));
+    auto* impl = static_cast<SPMapImpl*>(map);
+    int64_t total = impl->str_count + impl->int_count;
+    void* arr = sp_rt_array_alloc(total, sizeof(int64_t));
+    if (impl->elements_are_refs) {
+        sp_rt_array_mark_ref_elements(arr);
+    }
+    int64_t idx = 0;
+    for (int64_t i = 0; i < impl->str_capacity; ++i) {
+        if (impl->str_entries[i].occupied) {
+            int64_t v = impl->str_entries[i].val;
+            if (impl->elements_are_refs) sp_rt_retain(reinterpret_cast<void*>(v));
+            sp_rt_array_set_i64(arr, idx++, v);
+        }
+    }
+    for (int64_t i = 0; i < impl->int_capacity; ++i) {
+        if (impl->int_entries[i].occupied) {
+            int64_t v = impl->int_entries[i].val;
+            if (impl->elements_are_refs) sp_rt_retain(reinterpret_cast<void*>(v));
+            sp_rt_array_set_i64(arr, idx++, v);
+        }
+    }
+    return arr;
+}
+
 // Native Set<T> primitives
 // Phase 37 slice B: ARC-allocated (see sp_rt_list_alloc).
 void* sp_rt_set_alloc() {
@@ -2075,6 +2174,16 @@ static int64_t sp_call_binary_i64(void* callable, int64_t a, int64_t b) {
     auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(callable);
     return fn(a, b);
 }
+
+static bool sp_call_unary_bool(void* callable, int64_t arg) {
+    if (!callable) return false;
+    if (sp_rt_is_closure(callable)) {
+        auto fn = reinterpret_cast<bool (*)(void*, int64_t)>(sp_rt_closure_fn(callable));
+        return fn(sp_rt_closure_env(callable), arg);
+    }
+    auto fn = reinterpret_cast<bool (*)(int64_t)>(callable);
+    return fn(arg);
+}
 } // namespace
 
 void* sp_rt_array_map(void* arr, int64_t (*fn)(int64_t)) {
@@ -2096,7 +2205,7 @@ void* sp_rt_array_filter(void* arr, int64_t (*predicate)(int64_t)) {
     int64_t match_count = 0;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
+        if (predicate && sp_call_unary_bool(reinterpret_cast<void*>(predicate), val)) {
             match_count++;
         }
     }
@@ -2104,7 +2213,7 @@ void* sp_rt_array_filter(void* arr, int64_t (*predicate)(int64_t)) {
     int64_t out_idx = 0;
     for (int64_t i = 0; i < len; ++i) {
         int64_t val = sp_rt_array_get_i64(arr, i);
-        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
+        if (predicate && sp_call_unary_bool(reinterpret_cast<void*>(predicate), val)) {
             sp_rt_array_set_i64(result, out_idx++, val);
         }
     }
@@ -2120,6 +2229,41 @@ int64_t sp_rt_array_reduce(void* arr, int64_t (*fn)(int64_t, int64_t), int64_t i
         acc = sp_call_binary_i64(reinterpret_cast<void*>(fn), acc, val);
     }
     return acc;
+}
+
+bool sp_rt_array_any(void* arr, int64_t (*predicate)(int64_t)) {
+    if (!arr || !predicate) return false;
+    int64_t len = sp_rt_array_length(arr);
+    for (int64_t i = 0; i < len; ++i) {
+        if (sp_call_unary_bool(reinterpret_cast<void*>(predicate), sp_rt_array_get_i64(arr, i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sp_rt_array_all(void* arr, int64_t (*predicate)(int64_t)) {
+    if (!arr) return true;
+    if (!predicate) return false;
+    int64_t len = sp_rt_array_length(arr);
+    for (int64_t i = 0; i < len; ++i) {
+        if (!sp_call_unary_bool(reinterpret_cast<void*>(predicate), sp_rt_array_get_i64(arr, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t sp_rt_array_find(void* arr, int64_t (*predicate)(int64_t)) {
+    if (!arr || !predicate) return 0;
+    int64_t len = sp_rt_array_length(arr);
+    for (int64_t i = 0; i < len; ++i) {
+        int64_t val = sp_rt_array_get_i64(arr, i);
+        if (sp_call_unary_bool(reinterpret_cast<void*>(predicate), val)) {
+            return val;
+        }
+    }
+    return 0;
 }
 
 void* sp_rt_list_map(void* list, int64_t (*fn)(int64_t)) {
@@ -2140,7 +2284,7 @@ void* sp_rt_list_filter(void* list, int64_t (*predicate)(int64_t)) {
     void* result = sp_rt_list_alloc(sizeof(int64_t), sz);
     for (int64_t i = 0; i < sz; ++i) {
         int64_t val = sp_rt_list_get_i64(list, i);
-        if (predicate && sp_call_unary_i64(reinterpret_cast<void*>(predicate), val)) {
+        if (predicate && sp_call_unary_bool(reinterpret_cast<void*>(predicate), val)) {
             sp_rt_list_push_i64(result, val);
         }
     }
@@ -2156,6 +2300,41 @@ int64_t sp_rt_list_reduce(void* list, int64_t (*fn)(int64_t, int64_t), int64_t i
         acc = sp_call_binary_i64(reinterpret_cast<void*>(fn), acc, val);
     }
     return acc;
+}
+
+bool sp_rt_list_any(void* list, int64_t (*predicate)(int64_t)) {
+    if (!list || !predicate) return false;
+    int64_t sz = sp_rt_list_size(list);
+    for (int64_t i = 0; i < sz; ++i) {
+        if (sp_call_unary_bool(reinterpret_cast<void*>(predicate), sp_rt_list_get_i64(list, i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sp_rt_list_all(void* list, int64_t (*predicate)(int64_t)) {
+    if (!list) return true;
+    if (!predicate) return false;
+    int64_t sz = sp_rt_list_size(list);
+    for (int64_t i = 0; i < sz; ++i) {
+        if (!sp_call_unary_bool(reinterpret_cast<void*>(predicate), sp_rt_list_get_i64(list, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t sp_rt_list_find(void* list, int64_t (*predicate)(int64_t)) {
+    if (!list || !predicate) return 0;
+    int64_t sz = sp_rt_list_size(list);
+    for (int64_t i = 0; i < sz; ++i) {
+        int64_t val = sp_rt_list_get_i64(list, i);
+        if (sp_call_unary_bool(reinterpret_cast<void*>(predicate), val)) {
+            return val;
+        }
+    }
+    return 0;
 }
 
 double sp_rt_math_sqrt(double x) {

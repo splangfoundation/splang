@@ -231,3 +231,82 @@ TEST(RuntimeTest, ClosureAllocationLifecycleAndHigherOrderDispatch) {
     EXPECT_EQ(g_last_closure_env_value, 42);
     EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc);
 }
+
+static int g_map_obj_dtors = 0;
+static void test_map_obj_dtor(void* p) {
+    (void)p;
+    g_map_obj_dtors++;
+}
+
+static bool pred_gt_threshold(void* env, int64_t x) {
+    return x > *static_cast<int64_t*>(env);
+}
+
+static bool pred_all_positive(int64_t x) {
+    return x > 0;
+}
+
+TEST(RuntimeTest, TypedMapDoubleAndObjectARCStorageAndCombinators) {
+    g_map_obj_dtors = 0;
+    uint64_t initial_arc = sp_rt_mem_active_arc_objects();
+
+    // 1. Double values preserve exact IEEE-754 bits
+    void* fmap = sp_rt_map_alloc();
+    ASSERT_NE(fmap, nullptr);
+    sp_rt_map_set_str_f64(fmap, "pi", 3.14159);
+    sp_rt_map_set_i64_f64(fmap, 7, 2.71828);
+    EXPECT_DOUBLE_EQ(sp_rt_map_get_str_f64(fmap, "pi"), 3.14159);
+    EXPECT_DOUBLE_EQ(sp_rt_map_get_i64_f64(fmap, 7), 2.71828);
+    EXPECT_DOUBLE_EQ(sp_rt_map_get_str_f64(fmap, "missing"), 0.0);
+    sp_rt_release(fmap);
+
+    // 2. ARC object values retain on store and release on overwrite, remove, and map destroy
+    void* omap = sp_rt_map_alloc();
+    void* o1 = sp_rt_arc_alloc(16, test_map_obj_dtor);
+    void* o2 = sp_rt_arc_alloc(16, test_map_obj_dtor);
+    sp_rt_map_set_str_obj(omap, "a", o1);
+    EXPECT_EQ(sp_rt_strong_count(o1), 2u);
+
+    // Release caller share of o1 -> still kept alive by omap
+    sp_rt_release(o1);
+    EXPECT_EQ(g_map_obj_dtors, 0);
+
+    // Overwrite key "a" with o2 -> o1 is released & destroyed!
+    sp_rt_map_set_str_obj(omap, "a", o2);
+    EXPECT_EQ(g_map_obj_dtors, 1);
+    EXPECT_EQ(sp_rt_strong_count(o2), 2u);
+    sp_rt_release(o2);
+    EXPECT_EQ(g_map_obj_dtors, 1);
+
+    // keys() & values()
+    void* keys = sp_rt_map_keys(omap);
+    EXPECT_EQ(sp_rt_array_length(keys), 1);
+    void* vals = sp_rt_map_values(omap);
+    EXPECT_EQ(sp_rt_array_length(vals), 1);
+    EXPECT_EQ(sp_rt_strong_count(o2), 2u); // retained in vals
+    sp_rt_release(keys);
+    sp_rt_release(vals);
+    EXPECT_EQ(sp_rt_strong_count(o2), 1u);
+
+    // Destroy omap -> o2 destroyed
+    sp_rt_release(omap);
+    EXPECT_EQ(g_map_obj_dtors, 2);
+    EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc);
+
+    // 3. any/all/find combinators with capturing closure predicate
+    void* list = sp_rt_list_alloc(sizeof(int64_t), 4);
+    sp_rt_list_push_i64(list, 2);
+    sp_rt_list_push_i64(list, 5);
+    sp_rt_list_push_i64(list, 8);
+
+    void* cl = sp_rt_closure_alloc(reinterpret_cast<void*>(&pred_gt_threshold), sizeof(int64_t), nullptr);
+    *static_cast<int64_t*>(sp_rt_closure_env(cl)) = 4;
+    EXPECT_TRUE(sp_rt_list_any(list, reinterpret_cast<int64_t (*)(int64_t)>(cl)));
+    EXPECT_FALSE(sp_rt_list_all(list, reinterpret_cast<int64_t (*)(int64_t)>(cl)));
+    EXPECT_EQ(sp_rt_list_find(list, reinterpret_cast<int64_t (*)(int64_t)>(cl)), 5);
+    EXPECT_TRUE(sp_rt_list_all(list, reinterpret_cast<int64_t (*)(int64_t)>(&pred_all_positive)));
+
+    sp_rt_release(cl);
+    sp_rt_release(list);
+    EXPECT_EQ(sp_rt_mem_active_arc_objects(), initial_arc);
+}

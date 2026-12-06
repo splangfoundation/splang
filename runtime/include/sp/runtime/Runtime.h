@@ -141,17 +141,27 @@ extern "C" {
     int64_t sp_rt_map_size(void* map);
     void sp_rt_map_set_str(void* map, const char* key, int64_t val);
     int64_t sp_rt_map_get_str(void* map, const char* key);
+    void sp_rt_map_set_str_f64(void* map, const char* key, double val);
+    double sp_rt_map_get_str_f64(void* map, const char* key);
+    void sp_rt_map_set_str_obj(void* map, const char* key, void* val);
+    void* sp_rt_map_get_str_obj(void* map, const char* key);
     bool sp_rt_map_contains_str(void* map, const char* key);
     // Phase 6 slice A: key access by ordinal for `for (key in map)`.
     const char* sp_rt_map_str_key_at(void* map, int64_t index);
     int64_t sp_rt_map_int_key_at(void* map, int64_t index);
     void sp_rt_map_set_i64(void* map, int64_t key, int64_t val);
     int64_t sp_rt_map_get_i64(void* map, int64_t key);
+    void sp_rt_map_set_i64_f64(void* map, int64_t key, double val);
+    double sp_rt_map_get_i64_f64(void* map, int64_t key);
+    void sp_rt_map_set_i64_obj(void* map, int64_t key, void* val);
+    void* sp_rt_map_get_i64_obj(void* map, int64_t key);
     bool sp_rt_map_contains_i64(void* map, int64_t key);
     void sp_rt_map_remove_str(void* map, const char* key);
     void sp_rt_map_remove_i64(void* map, int64_t key);
     void sp_rt_map_clear(void* map);
     bool sp_rt_map_is_empty(void* map);
+    void* sp_rt_map_keys(void* map);
+    void* sp_rt_map_values(void* map);
 
     // Native Set<T> primitives
     void* sp_rt_set_alloc();
@@ -203,10 +213,16 @@ extern "C" {
     void* sp_rt_array_map(void* arr, int64_t (*fn)(int64_t));
     void* sp_rt_array_filter(void* arr, int64_t (*predicate)(int64_t));
     int64_t sp_rt_array_reduce(void* arr, int64_t (*fn)(int64_t, int64_t), int64_t initial);
+    bool sp_rt_array_any(void* arr, int64_t (*predicate)(int64_t));
+    bool sp_rt_array_all(void* arr, int64_t (*predicate)(int64_t));
+    int64_t sp_rt_array_find(void* arr, int64_t (*predicate)(int64_t));
 
     void* sp_rt_list_map(void* list, int64_t (*fn)(int64_t));
     void* sp_rt_list_filter(void* list, int64_t (*predicate)(int64_t));
     int64_t sp_rt_list_reduce(void* list, int64_t (*fn)(int64_t, int64_t), int64_t initial);
+    bool sp_rt_list_any(void* list, int64_t (*predicate)(int64_t));
+    bool sp_rt_list_all(void* list, int64_t (*predicate)(int64_t));
+    int64_t sp_rt_list_find(void* list, int64_t (*predicate)(int64_t));
 
     // Math functions
     double sp_rt_math_sqrt(double x);
