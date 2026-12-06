@@ -499,19 +499,26 @@ TEST(IRBuilderTest, BareMethodNameAsValueStillFailsIRGeneration) {
     EXPECT_EQ(compileToIR(source), nullptr);
 }
 
-// Phase 3 slice A: a lambda that captures an outer variable still fails
-// loudly (capturing lambdas are not lowered; previously the captured
-// variable silently became 0 inside the lambda body).
-TEST(IRBuilderTest, CapturingLambdaAsValueStillFailsIRGeneration) {
+// Phase 1 (v4.1.1): capturing lambdas lower to an ARC-managed closure object
+// paired with a closure destructor and runtime dispatch helpers.
+TEST(IRBuilderTest, CapturingLambdaCompilesWithClosureAllocation) {
     const std::string source = R"(
         fn main() -> int {
             let base = 10;
-            let f = (int x) -> int { return x + base; };
+            let f = (int x) => { return x + base; };
             return f(5);
         }
     )";
 
-    EXPECT_EQ(compileToIR(source), nullptr);
+    auto module = compileToIR(source);
+    ASSERT_NE(module, nullptr);
+
+    ir::IRPrinter printer;
+    std::string irText = printer.print(*module);
+    EXPECT_NE(irText.find("sp_rt_closure_alloc"), std::string::npos);
+    EXPECT_NE(irText.find("sp_rt_closure_env"), std::string::npos);
+    EXPECT_NE(irText.find("sp_rt_is_closure"), std::string::npos);
+    EXPECT_NE(irText.find("sp_rt_closure_fn"), std::string::npos);
 }
 
 // Phase 3 slice A: a non-capturing lambda still compiles (control case

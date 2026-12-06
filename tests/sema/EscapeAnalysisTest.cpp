@@ -217,3 +217,29 @@ TEST(EscapeAnalysisTest, ObjectReturnedFromLambdaBodyEscapes) {
     EXPECT_TRUE(escapeAnalysis.escapes("testLambdaReturn", "w"));
     EXPECT_EQ(escapeAnalysis.getEscapeState("testLambdaReturn", "w"), EscapeState::GlobalEscaping);
 }
+
+TEST(EscapeAnalysisTest, ObjectCapturedByClosureEscapesWithoutBeingReturned) {
+    DiagnosticEngine diag(std::cerr);
+    std::string source = R"(
+        class Widget {
+            int val;
+            Widget(int v) { this.val = v; }
+        }
+
+        fn testClosureCapture() {
+            var w = new Widget(7);
+            var f = (int x) => x + w.val;
+            var y = f(3);
+        }
+    )";
+
+    auto program = parseSource(source, diag);
+    ASSERT_NE(program, nullptr);
+    EXPECT_FALSE(diag.hasErrors());
+
+    EscapeAnalysis escapeAnalysis;
+    escapeAnalysis.analyze(*program);
+
+    EXPECT_TRUE(escapeAnalysis.escapes("testClosureCapture", "w"));
+    EXPECT_EQ(escapeAnalysis.getEscapeState("testClosureCapture", "w"), EscapeState::GlobalEscaping);
+}
