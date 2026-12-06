@@ -1118,6 +1118,9 @@ TypePtr TypeContext::resolveType(const std::string& rawTypeStr) {
         // differently-typed accumulator (a true generic fold) is still
         // unsupported.
         listCls->addMethod({"reduce", getFunctionType({getAny()}, elem ? elem : m_int64Type), "public", false, false, false});
+        listCls->addMethod({"any", getFunctionType({getAny()}, m_boolType), "public", false, false, false});
+        listCls->addMethod({"all", getFunctionType({getAny()}, m_boolType), "public", false, false, false});
+        listCls->addMethod({"find", getFunctionType({getAny()}, getNullableType(elem ? elem : m_int64Type)), "public", false, false, false});
         return listCls;
     }
 

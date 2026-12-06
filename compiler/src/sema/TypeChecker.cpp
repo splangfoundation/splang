@@ -702,6 +702,14 @@ void TypeChecker::visit(const ast::CallExpr& node) {
                 m_currentExprType = arr.getElementType();
                 return;
             }
+            if (methodName == "any" || methodName == "all") {
+                m_currentExprType = m_typeCtx.getBool();
+                return;
+            }
+            if (methodName == "find") {
+                m_currentExprType = m_typeCtx.getNullableType(arr.getElementType());
+                return;
+            }
             if (methodName == "clear" || methodName == "removeAt") {
                 m_currentExprType = m_typeCtx.getVoid();
                 return;
@@ -728,6 +736,14 @@ void TypeChecker::visit(const ast::CallExpr& node) {
             }
             if (methodName == "contains" || methodName == "containsKey") {
                 m_currentExprType = m_typeCtx.getBool();
+                return;
+            }
+            if (methodName == "keys") {
+                m_currentExprType = m_typeCtx.getArrayType(mapType.getKeyType());
+                return;
+            }
+            if (methodName == "values") {
+                m_currentExprType = m_typeCtx.getArrayType(mapType.getValueType());
                 return;
             }
         }

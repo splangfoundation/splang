@@ -1424,6 +1424,10 @@ bool IRBuilder::isFreshPlusOneExpr(const ast::ExpressionNode& expr) {
                     recvType->isArray()) {
                     return true;
                 }
+                if ((mem->getMember() == "keys" || mem->getMember() == "values") &&
+                    recvType->isMap()) {
+                    return true;
+                }
             }
         }
         if (callRetType && callRetType->isFunction()) return true;
@@ -5800,7 +5804,27 @@ void IRBuilder::visit(const ast::AssignExpr& node) {
         }
 
         if (isMapType) {
-            if (idxVal->getType()->isPointer()) {
+            auto valSemaType = m_sema.getNodeType(&node.getValue());
+            emitContainerMarkRefElements("sp_rt_map_mark_ref_elements", objVal, valSemaType);
+            if (rhsVal->getType()->isFloatingPoint()) {
+                rhsVal = emitCastIfNeeded(rhsVal, IRType::getDouble());
+                if (idxVal->getType()->isPointer()) {
+                    auto setCall = std::make_shared<CallInst>(
+                        IRType::getVoid(),
+                        "sp_rt_map_set_str_f64",
+                        std::vector<IRValuePtr>{objVal, idxVal, rhsVal}
+                    );
+                    m_currentBlock->addInstruction(setCall);
+                } else {
+                    idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
+                    auto setCall = std::make_shared<CallInst>(
+                        IRType::getVoid(),
+                        "sp_rt_map_set_i64_f64",
+                        std::vector<IRValuePtr>{objVal, idxVal, rhsVal}
+                    );
+                    m_currentBlock->addInstruction(setCall);
+                }
+            } else if (idxVal->getType()->isPointer()) {
                 rhsVal = emitCastIfNeeded(rhsVal, IRType::getInt64());
                 auto setCall = std::make_shared<CallInst>(
                     IRType::getVoid(),
@@ -9252,9 +9276,33 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 if (!node.getArgs().empty()) {
                     node.getArgs()[0]->accept(*this);
                     auto idxVal = m_lastExprValue;
+                    auto semaCallType = m_sema.getNodeType(&node);
+                    IRTypePtr targetIRType = semaCallType ? mapType(semaCallType.get()) : IRType::getInt64();
                     if (semaObjType->isMap() || semaObjType->toString().rfind("Map", 0) == 0) {
                         std::string getReg = m_currentFunction->nextTempName("map_get");
-                        if (idxVal->getType()->isPointer()) {
+                        bool isFloatVal = targetIRType && targetIRType->isFloatingPoint();
+                        if (isFloatVal) {
+                            IRValuePtr rawCall = nullptr;
+                            if (idxVal->getType()->isPointer()) {
+                                rawCall = std::make_shared<CallInst>(
+                                    IRType::getDouble(),
+                                    "sp_rt_map_get_str_f64",
+                                    std::vector<IRValuePtr>{objVal, idxVal},
+                                    getReg
+                                );
+                            } else {
+                                idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
+                                rawCall = std::make_shared<CallInst>(
+                                    IRType::getDouble(),
+                                    "sp_rt_map_get_i64_f64",
+                                    std::vector<IRValuePtr>{objVal, idxVal},
+                                    getReg
+                                );
+                            }
+                            m_currentBlock->addInstruction(std::static_pointer_cast<IRInstruction>(rawCall));
+                            m_lastExprValue = emitCastIfNeeded(rawCall, targetIRType);
+                            m_lastExprType = targetIRType;
+                        } else if (idxVal->getType()->isPointer()) {
                             auto callInst = std::make_shared<CallInst>(
                                 IRType::getInt64(),
                                 "sp_rt_map_get_str",
@@ -9262,8 +9310,8 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                                 getReg
                             );
                             m_currentBlock->addInstruction(callInst);
-                            m_lastExprValue = callInst;
-                            m_lastExprType = IRType::getInt64();
+                            m_lastExprValue = emitCastIfNeeded(callInst, targetIRType);
+                            m_lastExprType = targetIRType;
                         } else {
                             idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
                             auto callInst = std::make_shared<CallInst>(
@@ -9273,8 +9321,8 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                                 getReg
                             );
                             m_currentBlock->addInstruction(callInst);
-                            m_lastExprValue = callInst;
-                            m_lastExprType = IRType::getInt64();
+                            m_lastExprValue = emitCastIfNeeded(callInst, targetIRType);
+                            m_lastExprType = targetIRType;
                         }
                         return;
                     } else {
@@ -9287,8 +9335,8 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                             getReg
                         );
                         m_currentBlock->addInstruction(callInst);
-                        m_lastExprValue = callInst;
-                        m_lastExprType = IRType::getInt64();
+                        m_lastExprValue = emitCastIfNeeded(callInst, targetIRType);
+                        m_lastExprType = targetIRType;
                         return;
                     }
                 }
@@ -9296,32 +9344,39 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 if (node.getArgs().size() >= 2) {
                     node.getArgs()[0]->accept(*this);
                     auto idxVal = m_lastExprValue;
-                    // Phase 7 slice C: a map/list/array stores the
-                    // value as raw i64 bits — retain a reference-typed
-                    // value (and key) into the container (see
-                    // emitContainerElementRetain).
                     emitContainerElementRetain(node.getArgs()[0].get(), idxVal);
                     node.getArgs()[1]->accept(*this);
                     emitContainerElementRetain(node.getArgs()[1].get(), m_lastExprValue);
-                    auto valVal = emitCastIfNeeded(m_lastExprValue, IRType::getInt64());
                     if (semaObjType->isMap() || semaObjType->toString().rfind("Map", 0) == 0) {
-                        if (idxVal->getType()->isPointer()) {
-                            auto callInst = std::make_shared<CallInst>(
-                                IRType::getVoid(),
-                                "sp_rt_map_set_str",
-                                std::vector<IRValuePtr>{objVal, idxVal, valVal}
-                            );
-                            m_currentBlock->addInstruction(callInst);
+                        auto valSemaType = m_sema.getNodeType(node.getArgs()[1].get());
+                        emitContainerMarkRefElements("sp_rt_map_mark_ref_elements", objVal, valSemaType);
+                        if (m_lastExprType && m_lastExprType->isFloatingPoint()) {
+                            auto valF64 = emitCastIfNeeded(m_lastExprValue, IRType::getDouble());
+                            if (idxVal->getType()->isPointer()) {
+                                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                                    IRType::getVoid(), "sp_rt_map_set_str_f64",
+                                    std::vector<IRValuePtr>{objVal, idxVal, valF64}));
+                            } else {
+                                idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
+                                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                                    IRType::getVoid(), "sp_rt_map_set_i64_f64",
+                                    std::vector<IRValuePtr>{objVal, idxVal, valF64}));
+                            }
                         } else {
-                            idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
-                            auto callInst = std::make_shared<CallInst>(
-                                IRType::getVoid(),
-                                "sp_rt_map_set_i64",
-                                std::vector<IRValuePtr>{objVal, idxVal, valVal}
-                            );
-                            m_currentBlock->addInstruction(callInst);
+                            auto valVal = emitCastIfNeeded(m_lastExprValue, IRType::getInt64());
+                            if (idxVal->getType()->isPointer()) {
+                                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                                    IRType::getVoid(), "sp_rt_map_set_str",
+                                    std::vector<IRValuePtr>{objVal, idxVal, valVal}));
+                            } else {
+                                idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
+                                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                                    IRType::getVoid(), "sp_rt_map_set_i64",
+                                    std::vector<IRValuePtr>{objVal, idxVal, valVal}));
+                            }
                         }
                     } else {
+                        auto valVal = emitCastIfNeeded(m_lastExprValue, IRType::getInt64());
                         idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
                         auto callInst = std::make_shared<CallInst>(
                             IRType::getVoid(),
@@ -9334,6 +9389,28 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                     m_lastExprType = IRType::getVoid();
                     return;
                 }
+            } else if (methodName == "keys" && (semaObjType->isMap() || semaObjType->toString().rfind("Map", 0) == 0)) {
+                auto callInst = std::make_shared<CallInst>(
+                    IRType::getPointer(),
+                    "sp_rt_map_keys",
+                    std::vector<IRValuePtr>{objVal},
+                    m_currentFunction->nextTempName("map_keys")
+                );
+                m_currentBlock->addInstruction(callInst);
+                m_lastExprValue = callInst;
+                m_lastExprType = IRType::getPointer();
+                return;
+            } else if (methodName == "values" && (semaObjType->isMap() || semaObjType->toString().rfind("Map", 0) == 0)) {
+                auto callInst = std::make_shared<CallInst>(
+                    IRType::getPointer(),
+                    "sp_rt_map_values",
+                    std::vector<IRValuePtr>{objVal},
+                    m_currentFunction->nextTempName("map_values")
+                );
+                m_currentBlock->addInstruction(callInst);
+                m_lastExprValue = callInst;
+                m_lastExprType = IRType::getPointer();
+                return;
             } else if (methodName == "isEmpty") {
                 std::string fnName = isSet ? "sp_rt_set_size"
                                      : semaObjType->isArray() ? "sp_rt_array_length"
@@ -9421,6 +9498,53 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                     m_currentBlock->addInstruction(callInst);
                     m_lastExprValue = callInst;
                     m_lastExprType = IRType::getInt64();
+                    return;
+                }
+            } else if (methodName == "any") {
+                if (!node.getArgs().empty()) {
+                    node.getArgs()[0]->accept(*this);
+                    auto fnVal = m_lastExprValue;
+                    auto callInst = std::make_shared<CallInst>(
+                        IRType::getInt1(),
+                        semaObjType->isArray() ? "sp_rt_array_any" : "sp_rt_list_any",
+                        std::vector<IRValuePtr>{objVal, fnVal},
+                        m_currentFunction->nextTempName("any_res")
+                    );
+                    m_currentBlock->addInstruction(callInst);
+                    m_lastExprValue = callInst;
+                    m_lastExprType = IRType::getInt1();
+                    return;
+                }
+            } else if (methodName == "all") {
+                if (!node.getArgs().empty()) {
+                    node.getArgs()[0]->accept(*this);
+                    auto fnVal = m_lastExprValue;
+                    auto callInst = std::make_shared<CallInst>(
+                        IRType::getInt1(),
+                        semaObjType->isArray() ? "sp_rt_array_all" : "sp_rt_list_all",
+                        std::vector<IRValuePtr>{objVal, fnVal},
+                        m_currentFunction->nextTempName("all_res")
+                    );
+                    m_currentBlock->addInstruction(callInst);
+                    m_lastExprValue = callInst;
+                    m_lastExprType = IRType::getInt1();
+                    return;
+                }
+            } else if (methodName == "find") {
+                if (!node.getArgs().empty()) {
+                    node.getArgs()[0]->accept(*this);
+                    auto fnVal = m_lastExprValue;
+                    auto semaCallType = m_sema.getNodeType(&node);
+                    IRTypePtr targetIRType = semaCallType ? mapType(semaCallType.get()) : IRType::getInt64();
+                    auto callInst = std::make_shared<CallInst>(
+                        IRType::getInt64(),
+                        semaObjType->isArray() ? "sp_rt_array_find" : "sp_rt_list_find",
+                        std::vector<IRValuePtr>{objVal, fnVal},
+                        m_currentFunction->nextTempName("find_res")
+                    );
+                    m_currentBlock->addInstruction(callInst);
+                    m_lastExprValue = emitCastIfNeeded(callInst, targetIRType);
+                    m_lastExprType = targetIRType;
                     return;
                 }
             }
@@ -11323,7 +11447,32 @@ void IRBuilder::visit(const ast::IndexExpr& node) {
     }
 
     if (isMapType) {
-        if (idxVal->getType()->isPointer()) {
+        bool isFloatVal = targetIRType && targetIRType->isFloatingPoint();
+        if (isFloatVal) {
+            std::string getReg = m_currentFunction->nextTempName("map_f64");
+            if (idxVal->getType()->isPointer()) {
+                auto getCall = std::make_shared<CallInst>(
+                    IRType::getDouble(),
+                    "sp_rt_map_get_str_f64",
+                    std::vector<IRValuePtr>{objVal, idxVal},
+                    getReg
+                );
+                m_currentBlock->addInstruction(getCall);
+                m_lastExprValue = emitCastIfNeeded(getCall, targetIRType);
+                m_lastExprType = targetIRType;
+            } else {
+                idxVal = emitCastIfNeeded(idxVal, IRType::getInt64());
+                auto getCall = std::make_shared<CallInst>(
+                    IRType::getDouble(),
+                    "sp_rt_map_get_i64_f64",
+                    std::vector<IRValuePtr>{objVal, idxVal},
+                    getReg
+                );
+                m_currentBlock->addInstruction(getCall);
+                m_lastExprValue = emitCastIfNeeded(getCall, targetIRType);
+                m_lastExprType = targetIRType;
+            }
+        } else if (idxVal->getType()->isPointer()) {
             std::string getReg = m_currentFunction->nextTempName("map_val");
             auto getCall = std::make_shared<CallInst>(
                 IRType::getInt64(),
@@ -11471,24 +11620,20 @@ void IRBuilder::visit(const ast::ArrayExpr& node) {
     recordTempLiteralResult(node);
 }
 void IRBuilder::visit(const ast::MapExpr& node) {
-    // Phase 3 slice B (pro-4.0.0): real map literals. A literal lowers
-    // to sp_rt_map_alloc followed by one sp_rt_map_set_str / set_i64
-    // per entry, matching the existing map index/store lowering.
-    //
-    // TYPING RULES (the runtime stores int64 values only):
-    // - keys: string (set_str) or integer/char/bool (set_i64, cast to
-    //   i64). Any other key type is a loud error[E1000].
-    // - values: integer/char/bool only (cast to i64). String, float,
-    //   struct, array, map or Result/Option values have no runtime
-    //   representation and fail loudly instead of being silently
-    //   dropped or truncated.
-    // - an empty literal allocates an empty map (sema types it
-    //   Map<string, Any>).
+    // Phase 2 (v4.1.1): Full typed map literals supporting string/int keys
+    // and int/bool/char/float/double/string/ptr/ARC object/closure values.
     auto allocCall = std::make_shared<CallInst>(IRType::getPointer(), "sp_rt_map_alloc",
                                                 std::vector<IRValuePtr>{},
                                                 m_currentFunction->nextTempName("map_alloc"));
     m_currentBlock->addInstruction(allocCall);
     IRValuePtr mapVal = allocCall;
+
+    auto mapSemaType = m_sema.getNodeType(&node);
+    sema::TypePtr mapValType = nullptr;
+    if (mapSemaType && mapSemaType->isMap()) {
+        mapValType = static_cast<const sema::MapType&>(*mapSemaType).getValueType();
+        emitContainerMarkRefElements("sp_rt_map_mark_ref_elements", mapVal, mapValType);
+    }
 
     for (const auto& entry : node.getEntries()) {
         if (!entry.first || !entry.second) continue;
@@ -11505,15 +11650,17 @@ void IRBuilder::visit(const ast::MapExpr& node) {
             m_lastExprType = nullptr;
             return;
         }
-        bool valueIsInt = valueType && (valueType->isInteger() || valueType->isChar() || valueType->isBoolean() ||
-                                        valueType->isUnsignedInteger());
-        if (!valueIsInt && valueType && !valueType->isError()) {
-            reportUnsupported(entry.second->getLocation(),
-                              "map literal with '" + valueType->toString() + "' value",
-                              "map values must be integers in this phase; the map runtime stores int64 values only");
-            m_lastExprValue = nullptr;
-            m_lastExprType = nullptr;
-            return;
+
+        if (valueType && !valueType->isError()) {
+            IRTypePtr valIR = mapType(valueType.get());
+            if (valIR && valIR->isStruct()) {
+                reportUnsupported(entry.second->getLocation(),
+                                  "map literal with '" + valueType->toString() + "' value",
+                                  "multi-word struct/tagged-union map values are not supported in map literals");
+                m_lastExprValue = nullptr;
+                m_lastExprType = nullptr;
+                return;
+            }
         }
 
         entry.first->accept(*this);
@@ -11525,26 +11672,41 @@ void IRBuilder::visit(const ast::MapExpr& node) {
             m_lastExprType = nullptr;
             return;
         }
-        IRValuePtr valueI64 = emitCastIfNeeded(valueVal, IRType::getInt64());
-        if (keyIsString) {
-            auto setCall = std::make_shared<CallInst>(IRType::getVoid(), "sp_rt_map_set_str",
-                                                      std::vector<IRValuePtr>{mapVal, keyVal, valueI64});
-            m_currentBlock->addInstruction(setCall);
+
+        emitContainerMarkRefElements("sp_rt_map_mark_ref_elements", mapVal, valueType);
+        emitContainerElementRetain(entry.second.get(), valueVal);
+
+        bool storeAsFloat = (mapValType && mapValType->isFloatingPoint()) ||
+                            (valueType && valueType->isFloatingPoint());
+        if (storeAsFloat) {
+            IRValuePtr valueF64 = emitCastIfNeeded(valueVal, IRType::getDouble());
+            if (keyIsString) {
+                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_map_set_str_f64",
+                    std::vector<IRValuePtr>{mapVal, keyVal, valueF64}));
+            } else {
+                IRValuePtr keyI64 = emitCastIfNeeded(keyVal, IRType::getInt64());
+                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_map_set_i64_f64",
+                    std::vector<IRValuePtr>{mapVal, keyI64, valueF64}));
+            }
         } else {
-            IRValuePtr keyI64 = emitCastIfNeeded(keyVal, IRType::getInt64());
-            auto setCall = std::make_shared<CallInst>(IRType::getVoid(), "sp_rt_map_set_i64",
-                                                      std::vector<IRValuePtr>{mapVal, keyI64, valueI64});
-            m_currentBlock->addInstruction(setCall);
+            IRValuePtr valueI64 = emitCastIfNeeded(valueVal, IRType::getInt64());
+            if (keyIsString) {
+                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_map_set_str",
+                    std::vector<IRValuePtr>{mapVal, keyVal, valueI64}));
+            } else {
+                IRValuePtr keyI64 = emitCastIfNeeded(keyVal, IRType::getInt64());
+                m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                    IRType::getVoid(), "sp_rt_map_set_i64",
+                    std::vector<IRValuePtr>{mapVal, keyI64, valueI64}));
+            }
         }
     }
 
     m_lastExprValue = mapVal;
-    auto mapSemaType = m_sema.getNodeType(&node);
     m_lastExprType = mapSemaType ? mapType(mapSemaType.get()) : IRType::getPointer();
-    // Phase 37 slice B: a map literal is a +1 producer — a literal
-    // no adopter takes is released at the statement pop. (Map
-    // literals are never flagged: sema restricts their values to
-    // integers, so there are no retained elements to release.)
     recordTempLiteralResult(node);
 }
 void IRBuilder::visit(const ast::LambdaExpr& node) {

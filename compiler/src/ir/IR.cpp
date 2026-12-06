@@ -1172,6 +1172,50 @@ void IRModule::initRuntimeDeclarations() {
                     std::make_shared<ParameterValue>(IRType::getInt64(), "key", 1)},
                    true);
 
+    // Typed floating-point & ARC-object map helpers + keys/values (v4.1.1 Phase 2)
+    createFunction("sp_rt_map_set_str_f64", IRType::getVoid(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "key", 1),
+                    std::make_shared<ParameterValue>(IRType::getDouble(), "val", 2)},
+                   true);
+    createFunction("sp_rt_map_get_str_f64", IRType::getDouble(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "key", 1)},
+                   true);
+    createFunction("sp_rt_map_set_str_obj", IRType::getVoid(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "key", 1),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "val", 2)},
+                   true);
+    createFunction("sp_rt_map_get_str_obj", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "key", 1)},
+                   true);
+    createFunction("sp_rt_map_set_i64_f64", IRType::getVoid(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "key", 1),
+                    std::make_shared<ParameterValue>(IRType::getDouble(), "val", 2)},
+                   true);
+    createFunction("sp_rt_map_get_i64_f64", IRType::getDouble(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "key", 1)},
+                   true);
+    createFunction("sp_rt_map_set_i64_obj", IRType::getVoid(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "key", 1),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "val", 2)},
+                   true);
+    createFunction("sp_rt_map_get_i64_obj", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0),
+                    std::make_shared<ParameterValue>(IRType::getInt64(), "key", 1)},
+                   true);
+    createFunction("sp_rt_map_keys", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0)},
+                   true);
+    createFunction("sp_rt_map_values", IRType::getPointer(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "map", 0)},
+                   true);
+
     // Native Set<T> declarations
     createFunction("sp_rt_set_alloc", IRType::getPointer(), {}, true);
 
@@ -1346,6 +1390,32 @@ void IRModule::initRuntimeDeclarations() {
                    {std::make_shared<ParameterValue>(IRType::getPointer(), "list", 0),
                     std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1),
                     std::make_shared<ParameterValue>(IRType::getInt64(), "init", 2)},
+                   true);
+
+    createFunction("sp_rt_array_any", IRType::getInt1(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "arr", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
+                   true);
+    createFunction("sp_rt_array_all", IRType::getInt1(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "arr", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
+                   true);
+    createFunction("sp_rt_array_find", IRType::getInt64(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "arr", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
+                   true);
+
+    createFunction("sp_rt_list_any", IRType::getInt1(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "list", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
+                   true);
+    createFunction("sp_rt_list_all", IRType::getInt1(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "list", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
+                   true);
+    createFunction("sp_rt_list_find", IRType::getInt64(),
+                   {std::make_shared<ParameterValue>(IRType::getPointer(), "list", 0),
+                    std::make_shared<ParameterValue>(IRType::getPointer(), "fn", 1)},
                    true);
 
     // ========================================================================
