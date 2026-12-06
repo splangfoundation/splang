@@ -2005,6 +2005,38 @@ IRValuePtr IRBuilder::convertToStringValue(IRValuePtr val, IRTypePtr valType, co
     return call;
 }
 
+sema::TypePtr IRBuilder::resolveWithActiveTypeArgs(const sema::TypePtr& t) {
+    if (!t || m_activeTypeParams.empty()) return t;
+    std::string sub = sema::TypeContext::substituteType(t->toString(), m_activeTypeParams, m_activeTypeArgs);
+    auto resolved = asyncResolveType(sub);
+    return resolved ? resolved : t;
+}
+
+sema::TypePtr IRBuilder::resolveExprSemaType(const ast::ExpressionNode* expr) {
+    if (!expr) return nullptr;
+    if (m_currentClass && !m_activeTypeParams.empty()) {
+        std::string fieldName;
+        if (const auto* mem = dynamic_cast<const ast::MemberExpr*>(expr)) {
+            if (mem->hasObject()) {
+                if (const auto* objId = dynamic_cast<const ast::IdentifierExpr*>(&mem->getObject())) {
+                    if (objId->getName() == "this") fieldName = mem->getMember();
+                }
+            }
+        } else if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(expr)) {
+            fieldName = id->getName();
+        }
+        if (!fieldName.empty() && m_currentClass->fieldIndexMap.count(fieldName)) {
+            uint32_t idx = m_currentClass->fieldIndexMap.at(fieldName);
+            size_t vecIdx = m_currentClass->hasVTable ? (idx - 1) : idx;
+            if (vecIdx < m_currentClass->fields.size() && !m_currentClass->fields[vecIdx].typeName.empty()) {
+                auto resolved = asyncResolveType(m_currentClass->fields[vecIdx].typeName);
+                if (resolved) return resolved;
+            }
+        }
+    }
+    return resolveWithActiveTypeArgs(m_sema.getNodeType(expr));
+}
+
 IRTypePtr IRBuilder::mapType(const sema::Type* type) const {
     if (!type) return IRType::getInt32();
 
@@ -2053,6 +2085,9 @@ IRTypePtr IRBuilder::mapType(const sema::Type* type) const {
 }
 
 IRTypePtr IRBuilder::mapType(const std::string& typeName) const {
+    if (!typeName.empty() && typeName.back() == '?') {
+        return mapType(typeName.substr(0, typeName.size() - 1));
+    }
     if (typeName.empty() || typeName == "void") return IRType::getVoid();
     if (typeName == "bool") return IRType::getInt1();
     if (typeName == "byte" || typeName == "char" || typeName == "int8" || typeName == "uint8") return IRType::getInt8();
@@ -3335,7 +3370,7 @@ void IRBuilder::visit(const ast::ForInStmt& node) {
     popTempScope();
     if (!collVal) return;
 
-    auto semaIterType = m_sema.getNodeType(&node.getIterable());
+    auto semaIterType = resolveExprSemaType(&node.getIterable());
     bool isList = semaIterType && semaIterType->isClass() && semaIterType->toString().rfind("List", 0) == 0;
     // Phase 6 slice A: maps iterate over their keys (see below).
     bool isMap = semaIterType && semaIterType->isMap();
@@ -5250,6 +5285,10 @@ void IRBuilder::compileSpecializedMethod(
     setInsertPoint(entryBB);
     pushScope();
     m_currentClass = &layout;
+    auto prevTypeParams = std::move(m_activeTypeParams);
+    auto prevTypeArgs = std::move(m_activeTypeArgs);
+    m_activeTypeParams = typeParams;
+    m_activeTypeArgs = typeArgs;
 
     if (isAsync) {
         sema::TypePtr retSema = asyncResolveType(subRet);
@@ -5267,6 +5306,8 @@ void IRBuilder::compileSpecializedMethod(
         auto savedAsyncSM = std::move(m_asyncSM);
         if (asyncPrepareBody(decl, mangledName, retSema, paramSema, thisType) < 0) {
             popScope();
+            m_activeTypeParams = std::move(prevTypeParams);
+            m_activeTypeArgs = std::move(prevTypeArgs);
             m_inAsyncFunction = prevAsync;
             m_currentClass = nullptr;
             m_currentFunction = nullptr;
@@ -5282,6 +5323,8 @@ void IRBuilder::compileSpecializedMethod(
         asyncSMEnd();
         m_asyncSM = std::move(savedAsyncSM);
         popScope();
+        m_activeTypeParams = std::move(prevTypeParams);
+        m_activeTypeArgs = std::move(prevTypeArgs);
         m_inAsyncFunction = prevAsync;
         m_currentClass = nullptr;
         m_currentFunction = nullptr;
@@ -5336,6 +5379,8 @@ void IRBuilder::compileSpecializedMethod(
     }
 
     popScope();
+    m_activeTypeParams = std::move(prevTypeParams);
+    m_activeTypeArgs = std::move(prevTypeArgs);
     m_inAsyncFunction = prevAsync;
     m_currentClass = nullptr;
     m_currentFunction = nullptr;
@@ -6585,8 +6630,9 @@ void IRBuilder::emitClosureCall(IRValuePtr calleeVal, const sema::TypePtr& semaC
         return;
     }
 
-    if (semaCalleeType && semaCalleeType->isFunction()) {
-        auto fnType = std::dynamic_pointer_cast<sema::FunctionType>(semaCalleeType);
+    auto resolvedCalleeType = resolveWithActiveTypeArgs(semaCalleeType);
+    if (resolvedCalleeType && resolvedCalleeType->isFunction()) {
+        auto fnType = std::dynamic_pointer_cast<sema::FunctionType>(resolvedCalleeType);
         if (fnType) {
             const auto& paramTypes = fnType->getParamTypes();
             for (size_t i = 0; i < args.size() && i < paramTypes.size(); ++i) {
@@ -9276,7 +9322,7 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 if (!node.getArgs().empty()) {
                     node.getArgs()[0]->accept(*this);
                     auto idxVal = m_lastExprValue;
-                    auto semaCallType = m_sema.getNodeType(&node);
+                    auto semaCallType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node));
                     IRTypePtr targetIRType = semaCallType ? mapType(semaCallType.get()) : IRType::getInt64();
                     if (semaObjType->isMap() || semaObjType->toString().rfind("Map", 0) == 0) {
                         std::string getReg = m_currentFunction->nextTempName("map_get");
@@ -9534,7 +9580,7 @@ void IRBuilder::visit(const ast::CallExpr& node) {
                 if (!node.getArgs().empty()) {
                     node.getArgs()[0]->accept(*this);
                     auto fnVal = m_lastExprValue;
-                    auto semaCallType = m_sema.getNodeType(&node);
+                    auto semaCallType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node));
                     IRTypePtr targetIRType = semaCallType ? mapType(semaCallType.get()) : IRType::getInt64();
                     auto callInst = std::make_shared<CallInst>(
                         IRType::getInt64(),
@@ -10916,7 +10962,7 @@ void IRBuilder::visit(const ast::CallExpr& node) {
             );
             m_currentBlock->addInstruction(loadFn);
 
-            auto semaType = m_sema.getNodeType(&node);
+            auto semaType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node));
             IRTypePtr returnType = semaType ? mapType(semaType.get()) : IRType::getInt64();
             emitClosureCall(loadFn, m_sema.getNodeType(&node.getCallee()),
                             std::move(loweredArgs), returnType, node);
@@ -10933,7 +10979,7 @@ void IRBuilder::visit(const ast::CallExpr& node) {
         node.getCallee().accept(*this);
         IRValuePtr calleeVal = m_lastExprValue;
 
-        auto semaType = m_sema.getNodeType(&node);
+        auto semaType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node));
         IRTypePtr returnType = semaType ? mapType(semaType.get()) : IRType::getInt64();
         emitClosureCall(calleeVal, m_sema.getNodeType(&node.getCallee()),
                         std::move(loweredArgs), returnType, node);
@@ -11415,8 +11461,13 @@ void IRBuilder::visit(const ast::IndexExpr& node) {
         return;
     }
 
-    auto semaObjType = m_sema.getNodeType(&node.getObject());
-    auto semaResultType = m_sema.getNodeType(&node);
+    auto semaObjType = resolveExprSemaType(&node.getObject());
+    auto semaResultType = resolveWithActiveTypeArgs(m_sema.getNodeType(&node));
+    if (semaObjType && semaObjType->isMap() && (!semaResultType || semaResultType->isAny() || semaResultType->isError())) {
+        semaResultType = static_cast<const sema::MapType&>(*semaObjType).getValueType();
+    } else if (semaObjType && semaObjType->isArray() && (!semaResultType || semaResultType->isAny() || semaResultType->isError())) {
+        semaResultType = static_cast<const sema::ArrayType&>(*semaObjType).getElementType();
+    }
     if (semaResultType && semaResultType->isNullable()) {
         const auto* nullT = static_cast<const sema::NullableType*>(semaResultType.get());
         if (nullT && nullT->getUnderlyingType()) {

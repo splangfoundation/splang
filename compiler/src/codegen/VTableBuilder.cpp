@@ -8,6 +8,9 @@ VTableBuilder::VTableBuilder(const sema::SemanticAnalyzer& sema)
     : m_sema(sema) {}
 
 ir::IRTypePtr VTableBuilder::mapType(const std::string& typeName) const {
+    if (!typeName.empty() && typeName.back() == '?') {
+        return mapType(typeName.substr(0, typeName.size() - 1));
+    }
     if (typeName.empty() || typeName == "void") return ir::IRType::getVoid();
     if (typeName == "bool") return ir::IRType::getInt1();
     if (typeName == "int8" || typeName == "uint8" || typeName == "char" || typeName == "byte") return ir::IRType::getInt8();
@@ -17,7 +20,7 @@ ir::IRTypePtr VTableBuilder::mapType(const std::string& typeName) const {
     if (typeName == "float") return ir::IRType::getFloat();
     if (typeName == "double") return ir::IRType::getDouble();
     if (typeName == "string") return ir::IRType::getPointer(ir::IRType::getInt8());
-    if (typeName == "ptr" || typeName.rfind("ptr<", 0) == 0) return ir::IRType::getPointer();
+    if (typeName == "ptr" || typeName.rfind("ptr<", 0) == 0 || typeName.rfind("fn(", 0) == 0) return ir::IRType::getPointer();
 
     if (typeName == "Result" || typeName.rfind("Result<", 0) == 0) {
         return ir::IRType::getStruct("struct.Result", {ir::IRType::getInt32(), ir::IRType::getInt64()});

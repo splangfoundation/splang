@@ -147,6 +147,8 @@ public:
     // Type mapping utility
     IRTypePtr mapType(const sema::Type* type) const;
     IRTypePtr mapType(const std::string& typeName) const;
+    sema::TypePtr resolveWithActiveTypeArgs(const sema::TypePtr& t);
+    sema::TypePtr resolveExprSemaType(const ast::ExpressionNode* expr);
     // Phase 39 slice A: System V ABI coercion for `extern "C"`
     // struct params/returns. A struct of <=16 bytes is passed as its
     // eightbyte register values (INTEGER eightbyte -> i64, SSE
@@ -941,6 +943,8 @@ private:
         bool isConst{false};
     };
     std::unordered_map<std::string, GlobalVarInfo> m_globalVars;
+    std::vector<std::string> m_activeTypeParams;
+    std::vector<std::string> m_activeTypeArgs;
     void emitGlobalInitializer(const std::vector<const ast::VarDeclStmt*>& decls);
 };
 

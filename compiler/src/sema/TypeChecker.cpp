@@ -1251,7 +1251,7 @@ void TypeChecker::visit(const ast::LambdaExpr& node) {
             checkStmt(*blockBody);
             returnType = (m_currentFunctionReturnType && !m_currentFunctionReturnType->isUnknown() && !m_currentFunctionReturnType->isAny())
                              ? m_currentFunctionReturnType
-                             : m_typeCtx.getInt();
+                             : m_typeCtx.getVoid();
         } else {
             returnType = m_typeCtx.getInt();
         }
