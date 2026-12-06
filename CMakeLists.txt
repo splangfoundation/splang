@@ -67,15 +67,71 @@ endif()
 
 # Installation rules (Distribution package like Java JDK / C++ GCC)
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 install(TARGETS spc spm spls spd
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
 install(TARGETS sp_compiler sp_runtime
+    EXPORT SPTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+install(EXPORT SPTargets
+    FILE SPTargets.cmake
+    NAMESPACE SP::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SP
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SPConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/SPConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SP
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/SPConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/SPConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/SPConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SP
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SPCompilerConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/SPCompilerConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SPCompiler
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/SPCompilerConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/SPCompilerConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/SPCompilerConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SPCompiler
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SPRuntimeConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/SPRuntimeConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SPRuntime
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/SPRuntimeConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/SPRuntimeConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/SPRuntimeConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/SPRuntime
 )
 
 install(DIRECTORY runtime/include/
