@@ -128,24 +128,7 @@ public:
             }
             case JsonType::String: {
                 ss << "\"";
-                for (char c : strVal) {
-                    switch (c) {
-                        case '"': ss << "\\\""; break;
-                        case '\\': ss << "\\\\"; break;
-                        case '\b': ss << "\\b"; break;
-                        case '\f': ss << "\\f"; break;
-                        case '\n': ss << "\\n"; break;
-                        case '\r': ss << "\\r"; break;
-                        case '\t': ss << "\\t"; break;
-                        default:
-                            if (static_cast<unsigned char>(c) < 0x20) {
-                                ss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c) << std::dec;
-                            } else {
-                                ss << c;
-                            }
-                            break;
-                    }
-                }
+                appendEscaped(ss, strVal);
                 ss << "\"";
                 break;
             }
@@ -164,7 +147,9 @@ public:
                 for (const auto& [k, v] : objVal) {
                     if (!first) ss << ",";
                     first = false;
-                    ss << "\"" << k << "\":" << v.serialize();
+                    ss << "\"";
+                    appendEscaped(ss, k);
+                    ss << "\":" << v.serialize();
                 }
                 ss << "}";
                 break;
@@ -179,6 +164,63 @@ public:
     }
 
 private:
+    static void appendEscaped(std::ostringstream& ss, const std::string& val) {
+        for (char c : val) {
+            switch (c) {
+                case '"': ss << "\\\""; break;
+                case '\\': ss << "\\\\"; break;
+                case '\b': ss << "\\b"; break;
+                case '\f': ss << "\\f"; break;
+                case '\n': ss << "\\n"; break;
+                case '\r': ss << "\\r"; break;
+                case '\t': ss << "\\t"; break;
+                default:
+                    if (static_cast<unsigned char>(c) < 0x20) {
+                        ss << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                           << static_cast<int>(static_cast<unsigned char>(c)) << std::dec;
+                    } else {
+                        ss << c;
+                    }
+                    break;
+            }
+        }
+    }
+
+    static bool parseHex4(const std::string& src, size_t idx, uint32_t& out) {
+        if (idx + 4 > src.size()) return false;
+        uint32_t val = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            unsigned char ch = static_cast<unsigned char>(src[idx + i]);
+            val <<= 4;
+            if (ch >= '0' && ch <= '9') val |= (ch - '0');
+            else if (ch >= 'a' && ch <= 'f') val |= (ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') val |= (ch - 'A' + 10);
+            else return false;
+        }
+        out = val;
+        return true;
+    }
+
+    static void appendUtf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.append("\xEF\xBF\xBD");
+        }
+    }
+
     static void skipWhitespace(const std::string& src, size_t& idx) {
         while (idx < src.size() && (src[idx] == ' ' || src[idx] == '\t' || src[idx] == '\n' || src[idx] == '\r')) {
             idx++;
@@ -205,9 +247,25 @@ private:
                     case 'r': s += '\r'; break;
                     case 't': s += '\t'; break;
                     case 'u': {
-                        if (idx + 4 <= src.size()) {
-                            // hex 4 chars (skip full unicode handling, placeholder)
+                        uint32_t code = 0;
+                        if (parseHex4(src, idx, code)) {
                             idx += 4;
+                            if (code >= 0xD800 && code <= 0xDBFF) {
+                                uint32_t low = 0;
+                                if (idx + 6 <= src.size() && src[idx] == '\\' && src[idx + 1] == 'u' &&
+                                    parseHex4(src, idx + 2, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                                    idx += 6;
+                                    uint32_t cp = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                                    appendUtf8(s, cp);
+                                } else {
+                                    s.append("\xEF\xBF\xBD");
+                                }
+                            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                                s.append("\xEF\xBF\xBD");
+                            } else {
+                                appendUtf8(s, code);
+                            }
+                        } else {
                             s += '?';
                         }
                         break;

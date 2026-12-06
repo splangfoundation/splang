@@ -193,3 +193,41 @@ TEST(LspServerTest, RenameSymbol) {
         EXPECT_EQ(edit["newText"].asString(), "total");
     }
 }
+
+TEST(LspServerTest, JsonUnicodeAndSurrogatePairDecoding) {
+    // 1. ASCII + BMP Latin/Bangla/CJK + UTF-16 surrogate pair emoji (U+1F680 = \uD83D\uDE80)
+    const std::string payload =
+        "{\"ascii\":\"\\u0041\","
+        "\"bangla\":\"\\u09AC\\u09BE\\u0982\","
+        "\"cjk\":\"\\u4E2D\\u6587\","
+        "\"emoji\":\"\\uD83D\\uDE80\","
+        "\"loneHigh\":\"\\uD83Dx\","
+        "\"loneLow\":\"\\uDC00\"}";
+
+    JsonValue parsed = JsonValue::parse(payload);
+    EXPECT_EQ(parsed["ascii"].asString(), "A");
+    EXPECT_EQ(parsed["bangla"].asString(), "\xE0\xA6\xAC\xE0\xA6\xBE\xE0\xA6\x82");
+    EXPECT_EQ(parsed["cjk"].asString(), "\xE4\xB8\xAD\xE6\x96\x87");
+    EXPECT_EQ(parsed["emoji"].asString(), "\xF0\x9F\x9A\x80");
+    EXPECT_EQ(parsed["loneHigh"].asString(), "\xEF\xBF\xBDx");
+    EXPECT_EQ(parsed["loneLow"].asString(), "\xEF\xBF\xBD");
+
+    // 2. Roundtrip through LspServer didOpen + hover with Unicode comment escaped in JSON
+    std::stringstream in;
+    std::stringstream out;
+    LspServer server(in, out);
+    const std::string uri = "test://unicode_hover.sp";
+    const std::string didOpen =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+        "\"uri\":\"" + uri + "\",\"languageId\":\"sp\",\"version\":1,"
+        "\"text\":\"/// \\uD83D\\uDE80 \\u09AC\\u09BE\\u0982 launch\\nfn launch() -> int { return 1; }\\n\"}}}";
+    server.handleMessage(didOpen);
+
+    const std::string hoverReq =
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\","
+        "\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\"},\"position\":{\"line\":1,\"character\":4}}}";
+    JsonValue resp = JsonValue::parse(server.handleMessage(hoverReq));
+    std::string contents = resp["result"]["contents"]["value"].asString();
+    EXPECT_NE(contents.find("\xF0\x9F\x9A\x80"), std::string::npos);
+    EXPECT_NE(contents.find("\xE0\xA6\xAC\xE0\xA6\xBE\xE0\xA6\x82"), std::string::npos);
+}
