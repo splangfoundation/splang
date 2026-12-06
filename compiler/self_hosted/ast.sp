@@ -1,7 +1,7 @@
 // SP 2.0 Self-Hosted Compiler: Abstract Syntax Tree Nodes
 module spc.self_hosted.ast;
 
-import spc.self_hosted.tokens;
+import tokens;
 
 class ASTNode {
     int line;
@@ -52,9 +52,9 @@ class BinaryExpr : Expr {
 
 class CallExpr : Expr {
     Expr callee;
-    Expr[] args;
+    List<Expr> args;
 
-    CallExpr(Expr callee, Expr[] args, int line) {
+    CallExpr(Expr callee, List<Expr> args, int line) {
         this.line = line;
         this.callee = callee;
         this.args = args;
@@ -82,58 +82,90 @@ class AwaitExpr : Expr {
 // Statements
 class Stmt : ASTNode {
     string kind;
+    string varName;
+    string varType;
+    List<Stmt> blockStmts;
+    Stmt? thenStmt;
+    Stmt? elseStmt;
+
     Stmt(int line) {
         this.line = line;
         this.kind = "stmt";
+        this.varName = "";
+        this.varType = "";
+        this.blockStmts = new List<Stmt>();
+        this.thenStmt = null;
+        this.elseStmt = null;
     }
 }
 
 class BlockStmt : Stmt {
-    Stmt[] statements;
+    List<Stmt> statements;
 
-    BlockStmt(Stmt[] statements, int line) {
+    BlockStmt(List<Stmt> statements, int line) {
         this.line = line;
         this.kind = "block";
+        this.varName = "";
+        this.varType = "";
         this.statements = statements;
+        this.blockStmts = statements;
+        this.thenStmt = null;
+        this.elseStmt = null;
     }
 }
 
 class VarDeclStmt : Stmt {
     string name;
     string typeName;
-    Expr initializer;
+    Expr? initializer;
     bool isConst;
 
-    VarDeclStmt(string name, string typeName, Expr initializer, bool isConst, int line) {
+    VarDeclStmt(string name, string typeName, Expr? initializer, bool isConst, int line) {
         this.line = line;
         this.kind = "var_decl";
         this.name = name;
         this.typeName = typeName;
+        this.varName = name;
+        this.varType = typeName;
         this.initializer = initializer;
         this.isConst = isConst;
+        this.blockStmts = new List<Stmt>();
+        this.thenStmt = null;
+        this.elseStmt = null;
     }
 }
 
 class IfStmt : Stmt {
     Expr condition;
     Stmt thenBranch;
-    Stmt elseBranch;
+    Stmt? elseBranch;
 
-    IfStmt(Expr condition, Stmt thenBranch, Stmt elseBranch, int line) {
+    IfStmt(Expr condition, Stmt thenBranch, Stmt? elseBranch, int line) {
         this.line = line;
         this.kind = "if";
+        this.varName = "";
+        this.varType = "";
         this.condition = condition;
         this.thenBranch = thenBranch;
         this.elseBranch = elseBranch;
+        this.blockStmts = new List<Stmt>();
+        this.thenStmt = thenBranch;
+        this.elseStmt = elseBranch;
     }
 }
 
 class ReturnStmt : Stmt {
-    Expr value;
+    Expr? value;
 
-    ReturnStmt(Expr value, int line) {
+    ReturnStmt(Expr? value, int line) {
         this.line = line;
+        this.kind = "return";
+        this.varName = "";
+        this.varType = "";
         this.value = value;
+        this.blockStmts = new List<Stmt>();
+        this.thenStmt = null;
+        this.elseStmt = null;
     }
 }
 
@@ -142,7 +174,13 @@ class ExprStmt : Stmt {
 
     ExprStmt(Expr expr, int line) {
         this.line = line;
+        this.kind = "expr";
+        this.varName = "";
+        this.varType = "";
         this.expr = expr;
+        this.blockStmts = new List<Stmt>();
+        this.thenStmt = null;
+        this.elseStmt = null;
     }
 }
 
@@ -159,13 +197,13 @@ class Parameter {
 
 class FunctionDecl : ASTNode {
     string name;
-    Parameter[] params;
+    List<Parameter> params;
     string returnType;
     BlockStmt body;
     bool isAsync;
     bool isComptime;
 
-    FunctionDecl(string name, Parameter[] params, string returnType, BlockStmt body, bool isAsync, bool isComptime, int line) {
+    FunctionDecl(string name, List<Parameter> params, string returnType, BlockStmt body, bool isAsync, bool isComptime, int line) {
         this.line = line;
         this.name = name;
         this.params = params;
@@ -177,9 +215,9 @@ class FunctionDecl : ASTNode {
 }
 
 class ProgramNode : ASTNode {
-    FunctionDecl[] functions;
+    List<FunctionDecl> functions;
 
-    ProgramNode(FunctionDecl[] functions) {
+    ProgramNode(List<FunctionDecl> functions) {
         this.line = 1;
         this.functions = functions;
     }

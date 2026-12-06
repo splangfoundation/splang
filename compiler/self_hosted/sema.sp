@@ -1,7 +1,7 @@
 // SP 2.0 Self-Hosted Compiler: Semantic Analyzer
 module spc.self_hosted.sema;
 
-import spc.self_hosted.ast;
+import ast;
 
 class Symbol {
     string name;
@@ -14,11 +14,11 @@ class Symbol {
 }
 
 class Scope {
-    Symbol[] symbols;
-    Scope parent;
+    List<Symbol> symbols;
+    Scope? parent;
 
-    Scope(Scope parent) {
-        this.symbols = [];
+    Scope(Scope? parent) {
+        this.symbols = new List<Symbol>();
         this.parent = parent;
     }
 
@@ -26,16 +26,13 @@ class Scope {
         this.symbols.push(new Symbol(name, typeName));
     }
 
-    fn resolve(string name): Symbol {
+    fn resolve(string name): Symbol? {
         for (let i = 0; i < this.symbols.length(); i = i + 1) {
             if (this.symbols[i].name == name) {
                 return this.symbols[i];
             }
         }
-        if (this.parent != null) {
-            return this.parent.resolve(name);
-        }
-        return null;
+        return this.parent?.resolve(name);
     }
 }
 
@@ -53,40 +50,36 @@ class SemanticAnalyzer {
     }
 
     fn popScope() {
-        if (this.currentScope.parent != null) {
-            this.currentScope = this.currentScope.parent;
-        }
+        this.currentScope = this.currentScope.parent ?? this.currentScope;
     }
 
     fn reportError(string msg, int line) {
-        println("Semantic Error [line " + line.toString() + "]: " + msg);
+        println("Semantic Error [line " + line + "]: " + msg);
         this.errorCount = this.errorCount + 1;
     }
 
-    fn analyzeStmt(Stmt stmt) {
-        if (stmt == null) return;
+    fn analyzeStmt(Stmt? maybeStmt) {
+        if (maybeStmt == null) return;
+        let stmt: Stmt = maybeStmt ?? new Stmt(0);
 
         if (stmt.kind == "var_decl") {
-            let varDecl: VarDeclStmt = stmt;
-            this.currentScope.define(varDecl.name, varDecl.typeName);
+            this.currentScope.define(stmt.varName, stmt.varType);
             return;
         }
 
         if (stmt.kind == "block") {
-            let block: BlockStmt = stmt;
             this.pushScope();
-            for (let i = 0; i < block.statements.length(); i = i + 1) {
-                this.analyzeStmt(block.statements[i]);
+            for (let i = 0; i < stmt.blockStmts.length(); i = i + 1) {
+                this.analyzeStmt(stmt.blockStmts[i]);
             }
             this.popScope();
             return;
         }
 
         if (stmt.kind == "if") {
-            let ifStmt: IfStmt = stmt;
-            this.analyzeStmt(ifStmt.thenBranch);
-            if (ifStmt.elseBranch != null) {
-                this.analyzeStmt(ifStmt.elseBranch);
+            this.analyzeStmt(stmt.thenStmt);
+            if (stmt.elseStmt != null) {
+                this.analyzeStmt(stmt.elseStmt);
             }
             return;
         }

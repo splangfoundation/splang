@@ -1,21 +1,21 @@
 // SP 2.0 Self-Hosted Compiler: Lexer
 module spc.self_hosted.lexer;
 
-import spc.self_hosted.tokens;
+import tokens;
 
 class Lexer {
     string source;
     int cursor;
     int line;
     int col;
-    Token[] tokens;
+    List<Token> tokens;
 
     Lexer(string source) {
         this.source = source;
         this.cursor = 0;
         this.line = 1;
         this.col = 1;
-        this.tokens = [];
+        this.tokens = new List<Token>();
     }
 
     fn isAtEnd(): bool {
@@ -37,11 +37,13 @@ class Lexer {
     }
 
     fn isAlpha(string ch): bool {
-        return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_";
+        if (ch.length() != 1) return false;
+        return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".contains(ch);
     }
 
     fn isDigit(string ch): bool {
-        return ch >= "0" && ch <= "9";
+        if (ch.length() != 1) return false;
+        return "0123456789".contains(ch);
     }
 
     fn isAlphaNumeric(string ch): bool {
@@ -185,7 +187,7 @@ class Lexer {
         }
     }
 
-    fn tokenize(): Token[] {
+    fn tokenize(): List<Token> {
         while (!this.isAtEnd()) {
             this.scanToken();
         }

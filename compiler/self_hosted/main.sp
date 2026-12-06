@@ -1,11 +1,11 @@
 // SP 2.0 Self-Hosted Compiler: Driver Entry Point
 module spc.self_hosted.main;
 
-import spc.self_hosted.tokens;
-import spc.self_hosted.lexer;
-import spc.self_hosted.ast;
-import spc.self_hosted.parser;
-import spc.self_hosted.sema;
+import tokens;
+import lexer;
+import ast;
+import parser;
+import sema;
 
 fn compileSource(string source): int {
     println(">>> [SP 2.0 Self-Hosted Frontend] Starting compilation...");
@@ -13,12 +13,12 @@ fn compileSource(string source): int {
     // 1. Lexing
     let lexer = new Lexer(source);
     let tokens = lexer.tokenize();
-    println(">>> Tokenized " + tokens.length().toString() + " tokens successfully.");
+    println(">>> Tokenized " + tokens.length() + " tokens successfully.");
 
     // 2. Parsing
     let parser = new Parser(tokens);
     let program = parser.parseProgram();
-    println(">>> Parsed " + program.functions.length().toString() + " top-level functions.");
+    println(">>> Parsed " + program.functions.length() + " top-level functions.");
 
     // 3. Semantic Analysis
     let sema = new SemanticAnalyzer();

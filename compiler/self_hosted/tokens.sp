@@ -67,6 +67,6 @@ class Token {
     }
 
     fn toString(): string {
-        return "Token(" + this.lexeme + ", line: " + this.line.toString() + ")";
+        return "Token(" + this.lexeme + ", line: " + this.line + ")";
     }
 }

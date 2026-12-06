@@ -1,14 +1,14 @@
 // SP 2.0 Self-Hosted Compiler: Recursive Descent Parser
 module spc.self_hosted.parser;
 
-import spc.self_hosted.tokens;
-import spc.self_hosted.ast;
+import tokens;
+import ast;
 
 class Parser {
-    Token[] tokens;
+    List<Token> tokens;
     int cursor;
 
-    Parser(Token[] tokens) {
+    Parser(List<Token> tokens) {
         this.tokens = tokens;
         this.cursor = 0;
     }
@@ -56,7 +56,7 @@ class Parser {
         if (this.matchToken(TokenType.Identifier)) {
             let expr = new IdentifierExpr(t.lexeme, t.line);
             if (this.matchToken(TokenType.LParen)) {
-                let args: Expr[] = [];
+                let args = new List<Expr>();
                 if (!this.check(TokenType.RParen)) {
                     args.push(this.parseExpression());
                     while (this.matchToken(TokenType.Comma)) {
@@ -117,7 +117,7 @@ class Parser {
     fn parseBlock(): BlockStmt {
         let line = this.peek().line;
         this.matchToken(TokenType.LBrace);
-        let stmts: Stmt[] = [];
+        let stmts = new List<Stmt>();
 
         while (!this.check(TokenType.RBrace) && !this.isAtEnd()) {
             stmts.push(this.parseStatement());
@@ -137,7 +137,7 @@ class Parser {
             if (this.matchToken(TokenType.Colon)) {
                 typeName = this.advance().lexeme;
             }
-            let init: Expr = null;
+            let init: Expr? = null;
             if (this.matchToken(TokenType.Equal)) {
                 init = this.parseExpression();
             }
@@ -146,7 +146,7 @@ class Parser {
         }
 
         if (this.matchToken(TokenType.KwReturn)) {
-            let val: Expr = null;
+            let val: Expr? = null;
             if (!this.check(TokenType.Semi)) {
                 val = this.parseExpression();
             }
@@ -159,7 +159,7 @@ class Parser {
             let cond = this.parseExpression();
             this.matchToken(TokenType.RParen);
             let thenBranch = this.parseStatement();
-            let elseBranch: Stmt = null;
+            let elseBranch: Stmt? = null;
             if (this.matchToken(TokenType.KwElse)) {
                 elseBranch = this.parseStatement();
             }
@@ -182,7 +182,7 @@ class Parser {
         let nameTok = this.advance();
 
         this.matchToken(TokenType.LParen);
-        let params: Parameter[] = [];
+        let params = new List<Parameter>();
         if (!this.check(TokenType.RParen)) {
             let pType = this.advance().lexeme;
             let pName = this.advance().lexeme;
@@ -205,7 +205,7 @@ class Parser {
     }
 
     fn parseProgram(): ProgramNode {
-        let fns: FunctionDecl[] = [];
+        let fns = new List<FunctionDecl>();
         while (!this.isAtEnd()) {
             if (this.check(TokenType.KwFn) || this.check(TokenType.KwAsync) || this.check(TokenType.KwComptime)) {
                 fns.push(this.parseFunction());
