@@ -419,3 +419,95 @@ TEST(LspDepthTest, MalformedProgramsDoNotCrashIndex) {
         EXPECT_TRUE(symbols["result"].isArray()) << "documentSymbol failed for: " << src;
     }
 }
+
+TEST(LspDepthTest, CrossFileDefinitionAndHoverAcrossOpenAndWorkspaceFiles) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "spls-cross-file-test";
+    fs::create_directories(dir);
+    fs::path mathFile = dir / "math_util.sp";
+    {
+        std::ofstream f(mathFile);
+        f << "/// Adds two integers cleanly.\n"
+          << "public fn addNumbers(a: int, b: int) -> int {\n"
+          << "    return a + b;\n"
+          << "}\n";
+    }
+    auto toFileUri = [](const fs::path& p) {
+        std::string g = p.generic_string();
+        return (!g.empty() && g[0] == '/') ? ("file://" + g) : ("file:///" + g);
+    };
+    std::string rootUri = toFileUri(dir);
+    std::string mathUri = toFileUri(mathFile);
+    std::string mainUri = toFileUri(dir / "main.sp");
+
+    std::stringstream in, out;
+    LspServer server(in, out);
+    ASSERT_TRUE(call(server, 1, "initialize", "{\"rootUri\":\"" + rootUri + "\"}")["result"].isObject());
+
+    std::string mainSrc =
+        "import math_util;\n"
+        "fn main() {\n"
+        "    let total = addNumbers(3, 4);\n"
+        "}\n";
+    server.openDocument(mainUri, mainSrc);
+
+    // Go-to-definition on addNumbers (line 2, char 18) jumps to math_util.sp line 1
+    JsonValue defResp = call(server, 2, "textDocument/definition",
+                             "{\"textDocument\":{\"uri\":\"" + mainUri +
+                             "\"},\"position\":{\"line\":2,\"character\":18}}");
+    ASSERT_TRUE(defResp["result"].isObject()) << defResp.serialize();
+    std::string gotUri = defResp["result"]["uri"].asString();
+    EXPECT_NE(gotUri.find("math_util.sp"), std::string::npos) << gotUri;
+    EXPECT_EQ(defResp["result"]["range"]["start"]["line"].asInt(), 1);
+
+    // Hover on addNumbers shows signature + doc comment from math_util.sp
+    JsonValue hovResp = call(server, 3, "textDocument/hover",
+                             "{\"textDocument\":{\"uri\":\"" + mainUri +
+                             "\"},\"position\":{\"line\":2,\"character\":18}}");
+    ASSERT_TRUE(hovResp["result"].isObject()) << hovResp.serialize();
+    std::string md = hovResp["result"]["contents"]["value"].asString();
+    EXPECT_NE(md.find("addNumbers"), std::string::npos) << md;
+    EXPECT_NE(md.find("Adds two integers cleanly"), std::string::npos) << md;
+
+    (void)mathUri;
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+TEST(LspDepthTest, StdlibHoverAndDefinitionSignatures) {
+    std::stringstream in, out;
+    LspServer server(in, out);
+    call(server, 1, "initialize", "{}");
+
+    std::string uri = "file:///tmp/stdlib_hover_test.sp";
+    std::string src =
+        "import std.async;\n"
+        "import std.mem;\n"
+        "async fn work(t: Task<int>[]) {\n"
+        "    let s = stats();\n"
+        "    let xs = await Async.joinAllInt(t);\n"
+        "}\n";
+    server.openDocument(uri, src);
+
+    // 1. Virtual builtin stdlib hover: stats() (line 3, char 14)
+    JsonValue statsHover = call(server, 2, "textDocument/hover",
+                                "{\"textDocument\":{\"uri\":\"" + uri +
+                                "\"},\"position\":{\"line\":3,\"character\":14}}");
+    ASSERT_TRUE(statsHover["result"].isObject()) << statsHover.serialize();
+    std::string statsMd = statsHover["result"]["contents"]["value"].asString();
+    EXPECT_NE(statsMd.find("MemoryStats"), std::string::npos) << statsMd;
+
+    // 2. Stdlib .sp file hover + definition: Async.joinAllInt (line 4, char 25)
+    JsonValue joinHover = call(server, 3, "textDocument/hover",
+                               "{\"textDocument\":{\"uri\":\"" + uri +
+                               "\"},\"position\":{\"line\":4,\"character\":25}}");
+    ASSERT_TRUE(joinHover["result"].isObject()) << joinHover.serialize();
+    std::string joinMd = joinHover["result"]["contents"]["value"].asString();
+    EXPECT_NE(joinMd.find("joinAllInt"), std::string::npos) << joinMd;
+
+    JsonValue joinDef = call(server, 4, "textDocument/definition",
+                             "{\"textDocument\":{\"uri\":\"" + uri +
+                             "\"},\"position\":{\"line\":4,\"character\":25}}");
+    ASSERT_TRUE(joinDef["result"].isObject()) << joinDef.serialize();
+    EXPECT_NE(joinDef["result"]["uri"].asString().find("async.sp"), std::string::npos);
+}

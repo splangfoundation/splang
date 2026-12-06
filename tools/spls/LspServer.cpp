@@ -14,9 +14,11 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <unordered_set>
 
 namespace sp::lsp {
 
@@ -727,6 +729,18 @@ JsonValue LspServer::handleHover(const JsonValue&, const JsonValue& params) {
         }
     }
 
+    // 4. Cross-file imports, workspace files, and stdlib signatures/builtins
+    {
+        std::string targetUri;
+        Symbol sym;
+        std::string md;
+        if (resolveCrossFileSymbol(uri, source, pos.line, pos.character, word, targetUri, sym, md)) {
+            Hover h;
+            h.contents = md;
+            return h.toJson();
+        }
+    }
+
     return JsonValue{};
 }
 
@@ -772,6 +786,23 @@ JsonValue LspServer::handleDefinition(const JsonValue&, const JsonValue& params)
                 loc.range.end = Position{l, static_cast<int>(word.size())};
                 return loc.toJson();
             }
+        }
+    }
+
+    // Cross-file imports, open documents, workspace files, and stdlib .sp files
+    {
+        std::string targetUri;
+        Symbol sym;
+        std::string md;
+        if (resolveCrossFileSymbol(uri, source, pos.line, pos.character, word, targetUri, sym, md) &&
+            !targetUri.empty()) {
+            Location loc;
+            loc.uri = targetUri;
+            int l = std::max(0, sym.line - 1);
+            int c = std::max(0, sym.col - 1);
+            loc.range.start = Position{l, c};
+            loc.range.end = Position{l, c + static_cast<int>(sym.name.size())};
+            return loc.toJson();
         }
     }
 
@@ -1109,7 +1140,306 @@ std::string LspServer::uriToPath(const std::string& uri) {
             out.push_back(path[i]);
         }
     }
+    if (out.size() >= 3 && out[0] == '/' &&
+        std::isalpha(static_cast<unsigned char>(out[1])) && out[2] == ':') {
+        out.erase(0, 1);
+    }
     return out;
+}
+
+std::string LspServer::extractQualifierBeforeDot(const std::string& text, int line, int character) {
+    std::istringstream ss(text);
+    std::string lineStr;
+    for (int i = 0; i <= line; ++i) {
+        if (!std::getline(ss, lineStr)) return "";
+    }
+    if (lineStr.empty() || character < 0) return "";
+    int pos = std::min(character, static_cast<int>(lineStr.size()) - 1);
+    auto isId = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    while (pos > 0 && isId(lineStr[pos - 1])) {
+        --pos;
+    }
+    while (pos > 0 && (lineStr[pos - 1] == ' ' || lineStr[pos - 1] == '\t')) {
+        --pos;
+    }
+    if (pos <= 0 || lineStr[pos - 1] != '.') return "";
+    --pos;
+    while (pos > 0 && (lineStr[pos - 1] == ' ' || lineStr[pos - 1] == '\t')) {
+        --pos;
+    }
+    int end = pos;
+    while (pos > 0 && isId(lineStr[pos - 1])) {
+        --pos;
+    }
+    if (pos == end) return "";
+    return lineStr.substr(pos, end - pos);
+}
+
+void LspServer::ensureStdlibLoaded() const {
+    if (m_stdlibLoaded) return;
+    m_stdlibLoaded = true;
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    if (const char* envStdlib = std::getenv("SP_STDLIB_PATH")) {
+        if (*envStdlib) candidates.emplace_back(envStdlib);
+    }
+    if (!m_rootUri.empty()) {
+        std::string rootPath = uriToPath(m_rootUri);
+        if (!rootPath.empty()) candidates.emplace_back(fs::path(rootPath) / "stdlib");
+    }
+#ifdef SP_PROJECT_ROOT
+    candidates.emplace_back(fs::path(SP_PROJECT_ROOT) / "stdlib");
+#endif
+    candidates.emplace_back(fs::current_path() / "stdlib");
+
+    std::error_code ec;
+    fs::path chosen;
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec) && fs::is_directory(c, ec)) {
+            chosen = c;
+            break;
+        }
+    }
+    if (chosen.empty()) return;
+
+    size_t count = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             chosen, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec || count >= 200) break;
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.path().extension() != ".sp") continue;
+        std::string text = readFileText(entry.path().string());
+        if (text.empty()) continue;
+        std::string gen = entry.path().generic_string();
+        std::string uri = (!gen.empty() && gen[0] == '/') ? ("file://" + gen) : ("file:///" + gen);
+        m_stdlibFiles[uri] = std::move(text);
+        ++count;
+    }
+}
+
+namespace {
+
+std::vector<std::string> parseImportSpecs(const std::string& source) {
+    std::vector<std::string> specs;
+    std::istringstream ss(source);
+    std::string line;
+    while (std::getline(ss, line)) {
+        size_t s = line.find_first_not_of(" \t\r\n");
+        if (s == std::string::npos) continue;
+        if (line.compare(s, 7, "import ") != 0) continue;
+        size_t start = line.find_first_not_of(" \t\"", s + 7);
+        if (start == std::string::npos) continue;
+        size_t end = line.find_first_of(";\"\r\n \t", start);
+        if (end == std::string::npos) end = line.size();
+        if (end > start) {
+            specs.push_back(line.substr(start, end - start));
+        }
+    }
+    return specs;
+}
+
+std::string findBuiltinStdlibHover(const std::string& word, const std::string& qualifier) {
+    struct Entry {
+        const char* qual;
+        const char* name;
+        const char* sig;
+        const char* doc;
+    };
+    static constexpr Entry kBuiltins[] = {
+        {"", "println", "fn println(value: any) -> void", "Prints value followed by newline (`std.io`)."},
+        {"", "print", "fn print(value: any) -> void", "Prints value without trailing newline (`std.io`)."},
+        {"", "readLine", "fn readLine() -> string", "Reads a line from standard input (`std.io`)."},
+        {"", "tryReadLine", "fn tryReadLine() -> Result<string, IOError>", "Reads a line or returns `Err(IOError.UnexpectedEOF)` on EOF (`std.io`)."},
+        {"", "readText", "fn readText(path: string) -> string", "Reads an entire UTF-8 file (`std.fs`)."},
+        {"", "tryReadText", "fn tryReadText(path: string) -> Result<string, IOError>", "Reads a file safely returning `Result` (`std.fs`)."},
+        {"", "writeText", "fn writeText(path: string, content: string) -> void", "Writes text content to a file (`std.fs`)."},
+        {"", "tryListDir", "fn tryListDir(path: string) -> Result<string[], IOError>", "Lists directory entries safely (`std.fs`)."},
+        {"", "now", "fn now() -> int64", "Returns current Unix epoch time in milliseconds (`std.time`)."},
+        {"", "nowSeconds", "fn nowSeconds() -> int64", "Returns current Unix epoch time in seconds (`std.time`)."},
+        {"", "sleep", "fn sleep(ms: int) -> void", "Blocks the current thread for `ms` milliseconds (`std.time`)."},
+        {"", "sleep_async", "fn sleep_async(ms: int) -> Task<void>", "Returns an awaitable non-blocking timer task (`std.async`)."},
+        {"", "delayed_value", "fn delayed_value(ms: int, value: T) -> Task<T>", "Resolves with `value` after `ms` milliseconds without blocking (`std.async`)."},
+        {"", "stats", "fn stats() -> MemoryStats", "Returns atomic runtime allocation and ARC telemetry counters (`std.mem`)."},
+        {"", "totalAllocatedBytes", "fn totalAllocatedBytes() -> int", "Returns currently allocated runtime heap bytes (`std.mem`)."},
+        {"", "totalLiveObjects", "fn totalLiveObjects() -> int", "Returns live ARC-managed object count (`std.mem`)."},
+        {"Mem", "stats", "static fn Mem.stats() -> MemoryStats", "Returns atomic runtime allocation and ARC telemetry counters (`std.mem`)."},
+        {"Mem", "totalAllocatedBytes", "static fn Mem.totalAllocatedBytes() -> int", "Returns currently allocated runtime heap bytes (`std.mem`)."},
+        {"Mem", "totalLiveObjects", "static fn Mem.totalLiveObjects() -> int", "Returns live ARC-managed object count (`std.mem`)."},
+        {"Arena", "alloc", "fn Arena.alloc(size: int) -> int", "Allocates `size` bytes from the arena region (`std.mem`)."},
+        {"Arena", "reset", "fn Arena.reset() -> void", "Resets arena cursor in O(1) without freeing blocks (`std.mem`)."},
+        {"Arena", "destroy", "fn Arena.destroy() -> void", "Releases all memory blocks owned by the arena (`std.mem`)."},
+        {"Arena", "allocatedBytes", "fn Arena.allocatedBytes() -> int", "Returns bytes allocated inside the arena (`std.mem`)."},
+    };
+    for (const auto& e : kBuiltins) {
+        if (word != e.name) continue;
+        if (!qualifier.empty() && std::string(e.qual) != qualifier) continue;
+        if (qualifier.empty() && *e.qual != '\0') continue;
+        std::ostringstream md;
+        md << "```sp\n" << e.sig << "\n```\n\nbuiltin `" << word << "`\n\n" << e.doc << "\n";
+        return md.str();
+    }
+    return "";
+}
+
+} // namespace
+
+bool LspServer::resolveCrossFileSymbol(const std::string& uri, const std::string& source,
+                                       int line0, int col0, const std::string& word,
+                                       std::string& outUri, Symbol& outSym,
+                                       std::string& outHoverMarkdown) const {
+    outUri.clear();
+    outHoverMarkdown.clear();
+    ensureStdlibLoaded();
+
+    std::string qual = extractQualifierBeforeDot(source, line0, col0);
+    if (!qual.empty()) {
+        SymbolIndex local = buildIndex(uri);
+        if (local.valid()) {
+            // If qualifier is a local variable / parameter, map to its type name for member lookup.
+            std::vector<const Symbol*> vis = local.visibleAt(line0, col0);
+            for (const Symbol* s : vis) {
+                if (s && s->name == qual && !s->type.empty()) {
+                    std::string t = s->type;
+                    auto lt = t.find('<');
+                    if (lt != std::string::npos) t = t.substr(0, lt);
+                    if (!t.empty() && t.back() == '?') t.pop_back();
+                    qual = t;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<std::pair<std::string, std::string>> candidates;
+    std::unordered_set<std::string> seenUris;
+    seenUris.insert(uri);
+
+    auto addCandidate = [&](const std::string& u, const std::string& txt) {
+        if (u.empty() || txt.empty() || !seenUris.insert(u).second) return;
+        candidates.emplace_back(u, txt);
+    };
+
+    namespace fs = std::filesystem;
+    std::vector<std::string> imports = parseImportSpecs(source);
+    std::string curPathStr = uriToPath(uri);
+    fs::path curDir = curPathStr.empty() ? fs::path{} : fs::path(curPathStr).parent_path();
+    std::string rootPathStr = uriToPath(m_rootUri);
+    fs::path rootDir = rootPathStr.empty() ? fs::path{} : fs::path(rootPathStr);
+
+    // 1. Direct local imports first
+    for (const std::string& spec : imports) {
+        if (spec.rfind("std.", 0) == 0) continue;
+        std::string relSp = spec;
+        std::replace(relSp.begin(), relSp.end(), '.', '/');
+        if (relSp.size() < 3 || relSp.compare(relSp.size() - 3, 3, ".sp") != 0) {
+            relSp += ".sp";
+        }
+        std::vector<fs::path> searchBases;
+        if (!curDir.empty()) searchBases.push_back(curDir / relSp);
+        if (!rootDir.empty()) searchBases.push_back(rootDir / relSp);
+        for (const auto& base : searchBases) {
+            std::error_code ec;
+            fs::path lex = fs::weakly_canonical(base, ec);
+            std::string pStr = ec ? base.string() : lex.string();
+            std::string candUri = "file://" + pStr;
+            std::string gen = lex.generic_string();
+            std::string altUri = (!gen.empty() && gen[0] == '/') ? ("file://" + gen) : ("file:///" + gen);
+            if (auto it = m_documents.find(candUri); it != m_documents.end()) {
+                addCandidate(it->first, it->second);
+            } else if (auto it2 = m_documents.find(altUri); it2 != m_documents.end()) {
+                addCandidate(it2->first, it2->second);
+            } else if (auto wit = m_workspaceFiles.find(candUri); wit != m_workspaceFiles.end()) {
+                addCandidate(wit->first, wit->second);
+            } else if (fs::exists(base, ec)) {
+                std::string disk = readFileText(base.string());
+                if (!disk.empty()) addCandidate(altUri, disk);
+            }
+        }
+    }
+
+    // 2. Other open documents
+    for (const auto& [docUri, docText] : m_documents) {
+        addCandidate(docUri, docText);
+    }
+
+    // 3. Indexed workspace files
+    for (const auto& [wsUri, wsText] : m_workspaceFiles) {
+        addCandidate(wsUri, wsText);
+    }
+
+    // 4. Imported stdlib modules first, then remaining stdlib files
+    for (const std::string& spec : imports) {
+        if (spec.rfind("std.", 0) != 0) continue;
+        std::string modName = spec.substr(4);
+        for (const auto& [stdUri, stdText] : m_stdlibFiles) {
+            if (stdUri.find("/stdlib/" + modName + "/") != std::string::npos) {
+                addCandidate(stdUri, stdText);
+            }
+        }
+    }
+    for (const auto& [stdUri, stdText] : m_stdlibFiles) {
+        addCandidate(stdUri, stdText);
+    }
+
+    for (const auto& [candUri, candText] : candidates) {
+        SymbolIndex idx;
+        if (idx.build(candText, candUri) && idx.valid()) {
+            const Symbol* hit = qual.empty() ? idx.findTopLevel(word) : idx.findMember(qual, word);
+            if (hit) {
+                outUri = candUri;
+                outSym = *hit;
+                outHoverMarkdown = hoverTextFor(*hit);
+                return true;
+            }
+        }
+        // Fallback if candidate failed full sema (e.g. partial edits): DocGenerator outline
+        doc::DocGenerator docGen;
+        doc::DocModule mod = docGen.extractModule(candText, candUri);
+        for (const auto& entry : mod.entries) {
+            if (qual.empty() && entry.name == word) {
+                outUri = candUri;
+                outSym.name = entry.name;
+                outSym.signature = entry.signature;
+                outSym.docComment = entry.docComment;
+                outSym.line = std::max(1, entry.line);
+                outSym.col = 1;
+                std::ostringstream md;
+                md << "```sp\n" << entry.signature << "\n```\n";
+                if (!entry.docComment.empty()) md << "\n" << entry.docComment << "\n";
+                outHoverMarkdown = md.str();
+                return true;
+            }
+            if (!qual.empty() && entry.name == qual) {
+                for (const auto& mem : entry.members) {
+                    if (mem.name == word) {
+                        outUri = candUri;
+                        outSym.name = mem.name;
+                        outSym.parent = qual;
+                        outSym.kind = SymKind::Method;
+                        outSym.signature = mem.signature;
+                        outSym.docComment = mem.docComment;
+                        outSym.line = std::max(1, mem.line);
+                        outSym.col = 1;
+                        std::ostringstream md;
+                        md << "```sp\n" << mem.signature << "\n```\n";
+                        if (!mem.docComment.empty()) md << "\n" << mem.docComment << "\n";
+                        outHoverMarkdown = md.str();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    std::string builtinMd = findBuiltinStdlibHover(word, qual);
+    if (!builtinMd.empty()) {
+        outHoverMarkdown = builtinMd;
+        return true;
+    }
+
+    return false;
 }
 
 std::string LspServer::readFileText(const std::string& path) {

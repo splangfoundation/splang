@@ -77,15 +77,23 @@ private:
     // workspace-wide features only ever saw open documents.
     std::string m_rootUri;
     std::map<std::string, std::string> m_workspaceFiles; // uri -> text (on-disk, not open)
+    mutable std::map<std::string, std::string> m_stdlibFiles; // uri -> text
+    mutable bool m_stdlibLoaded{false};
 
     void sendNotification(const std::string& method, const JsonValue& params);
     void sendResponse(const JsonValue& id, const JsonValue& result);
     void sendError(const JsonValue& id, int code, const std::string& message);
 
     static std::string extractWordAtPosition(const std::string& text, int line, int character);
+    static std::string extractQualifierBeforeDot(const std::string& text, int line, int character);
     static std::string uriToPath(const std::string& uri);
     static std::string readFileText(const std::string& path);
     void indexWorkspace(const std::string& rootUri);
+    void ensureStdlibLoaded() const;
+    bool resolveCrossFileSymbol(const std::string& uri, const std::string& source,
+                                int line0, int col0, const std::string& word,
+                                std::string& outUri, Symbol& outSym,
+                                std::string& outHoverMarkdown) const;
     void searchTextForSymbols(const std::string& uri, const std::string& text, const std::string& queryLower, JsonValue& out, std::set<std::string>& seen) const;
 
     // Phase 4 slice B: AST-based symbol index for one document, built
