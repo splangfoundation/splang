@@ -61,7 +61,7 @@ add_library(spm_core
     spm/PackageArchive.cpp
 )
 target_include_directories(spm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(spm_core PUBLIC sp_compiler sp_runtime)
+target_link_libraries(spm_core PUBLIC sp_compiler sp_runtime sp_fmt sp_test_runner sp_doc_generator)
 target_compile_features(spm_core PUBLIC cxx_std_20)
 
 # SP Package Manager Executable (spm)

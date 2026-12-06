@@ -5,6 +5,9 @@
 #include "DependencyResolver.h"
 #include "Publish.h"
 #include "DependencyTree.h"
+#include "fmt/Formatter.h"
+#include "test/TestRunner.h"
+#include "doc/DocGenerator.h"
 #include <string>
 #include <vector>
 
@@ -34,6 +37,21 @@ struct VerifyResult {
     bool success{false};
     size_t packagesVerified{0};
     std::vector<std::string> warnings;
+    std::string errorMessage;
+};
+
+struct FmtResult {
+    bool success{false};
+    size_t filesChecked{0};
+    size_t filesChanged{0};
+    std::vector<std::string> changedFiles;
+    std::string errorMessage;
+};
+
+struct DocResult {
+    bool success{false};
+    size_t modulesDocumented{0};
+    std::string outputDir;
     std::string errorMessage;
 };
 
@@ -118,6 +136,18 @@ public:
     // explicit warning when the registry is unreachable). An empty
     // registryUrl resolves via defaultRegistryUrl().
     static std::vector<SearchResult> search(const std::string& query, const std::string& registryUrl = "");
+
+    // Unified project tooling commands (Phase 6)
+    static testing::TestSuiteResult test(const std::string& projectDir,
+                                         const std::string& filter = "",
+                                         bool verbose = false);
+    static FmtResult format(const std::string& projectDir,
+                            bool checkOnly = false,
+                            const fmt::FormatOptions& opts = {});
+    static DocResult doc(const std::string& projectDir,
+                         const std::string& outputDir = "",
+                         bool generateHtml = true,
+                         bool generateMarkdown = true);
 
 private:
     static std::string readFile(const std::string& path);

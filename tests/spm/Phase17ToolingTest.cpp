@@ -157,3 +157,49 @@ TEST_F(Phase17ToolingTest, WorkspaceMonorepoConfigAndBuild) {
     EXPECT_TRUE(wsBuildRes.success) << wsBuildRes.errorMessage;
     EXPECT_EQ(wsBuildRes.memberBinaries.size(), 2);
 }
+
+// 5. Unified spm fmt / doc / test commands
+TEST_F(Phase17ToolingTest, UnifiedFmtDocAndTestWorkflow) {
+    fs::path pkg = m_tempDir / "unified_pkg";
+    fs::create_directories(pkg / "src");
+    fs::create_directories(pkg / "tests");
+
+    {
+        std::ofstream toml(pkg / "sp.toml");
+        toml << "[package]\nname = \"unified_pkg\"\nversion = \"0.2.0\"\n";
+    }
+    {
+        std::ofstream src(pkg / "src" / "lib.sp");
+        src << "/// Greets a user cleanly.\n"
+            << "public fn greet(name:string)->string{\nreturn \"hi \"+name;\n}\n";
+    }
+    {
+        std::ofstream tst(pkg / "tests" / "basic_test.sp");
+        tst << "fn test_math() {\n    assert(1 + 1 == 2, \"math works\");\n}\n"
+            << "fn main() { test_math(); }\n";
+    }
+
+    // 1. Check fmt --check catches unformatted file, then fmt writes it
+    auto checkBefore = BuildOrchestrator::format(pkg.string(), /*checkOnly=*/true);
+    EXPECT_FALSE(checkBefore.success);
+    EXPECT_GE(checkBefore.filesChanged, 1u);
+
+    auto fmtRes = BuildOrchestrator::format(pkg.string(), /*checkOnly=*/false);
+    EXPECT_TRUE(fmtRes.success) << fmtRes.errorMessage;
+    EXPECT_GE(fmtRes.filesChecked, 2u);
+
+    auto checkAfter = BuildOrchestrator::format(pkg.string(), /*checkOnly=*/true);
+    EXPECT_TRUE(checkAfter.success);
+    EXPECT_EQ(checkAfter.filesChanged, 0u);
+
+    // 2. Generate documentation via BuildOrchestrator::doc
+    auto docRes = BuildOrchestrator::doc(pkg.string());
+    EXPECT_TRUE(docRes.success) << docRes.errorMessage;
+    EXPECT_GE(docRes.modulesDocumented, 1u);
+    EXPECT_TRUE(fs::exists(fs::path(docRes.outputDir)));
+
+    // 3. Run package tests via BuildOrchestrator::test
+    auto suite = BuildOrchestrator::test(pkg.string());
+    EXPECT_GE(suite.total, 1);
+    EXPECT_EQ(suite.failed, 0);
+}

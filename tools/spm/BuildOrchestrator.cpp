@@ -877,5 +877,114 @@ VerifyResult BuildOrchestrator::verify(const std::string& projectDir) {
     return result;
 }
 
+testing::TestSuiteResult BuildOrchestrator::test(const std::string& projectDir,
+                                                 const std::string& filter,
+                                                 bool verbose) {
+    testing::TestRunner runner(verbose);
+    fs::path root = fs::path(projectDir);
+    fs::path testsDir = root / "tests";
+    std::error_code ec;
+    if (fs::exists(testsDir, ec) && fs::is_directory(testsDir, ec)) {
+        auto suite = runner.runAll(testsDir.string(), filter);
+        if (suite.total > 0) return suite;
+    }
+    return runner.runAll(root.string(), filter);
+}
+
+FmtResult BuildOrchestrator::format(const std::string& projectDir,
+                                    bool checkOnly,
+                                    const fmt::FormatOptions& opts) {
+    FmtResult res;
+    std::error_code ec;
+    fs::path root(projectDir);
+    if (!fs::exists(root, ec)) {
+        res.errorMessage = "Project path does not exist: " + projectDir;
+        return res;
+    }
+
+    fmt::Formatter formatter(opts);
+    for (const auto& entry : fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.path().extension() != ".sp") continue;
+
+        fs::path rel = entry.path().lexically_relative(root);
+        bool skip = false;
+        for (const auto& part : rel) {
+            std::string p = part.string();
+            if (p == "target" || p == "build" || p == "node_modules" ||
+                p == ".git" || p == ".spm" || (!p.empty() && p[0] == '.')) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) continue;
+
+        std::string orig = readFile(entry.path().string());
+        std::string formatted = formatter.format(orig);
+        res.filesChecked++;
+        if (formatted != orig) {
+            res.filesChanged++;
+            res.changedFiles.push_back(entry.path().string());
+            if (!checkOnly) {
+                std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
+                if (!out) {
+                    res.errorMessage = "Failed to write formatted file: " + entry.path().string();
+                    return res;
+                }
+                out << formatted;
+            }
+        }
+    }
+
+    res.success = checkOnly ? (res.filesChanged == 0) : true;
+    return res;
+}
+
+DocResult BuildOrchestrator::doc(const std::string& projectDir,
+                                 const std::string& outputDir,
+                                 bool generateHtml,
+                                 bool generateMarkdown) {
+    DocResult res;
+    std::error_code ec;
+    fs::path root(projectDir);
+    if (!fs::exists(root, ec)) {
+        res.errorMessage = "Project path does not exist: " + projectDir;
+        return res;
+    }
+
+    doc::DocOptions opts;
+    opts.generateHtml = generateHtml;
+    opts.generateMarkdown = generateMarkdown;
+
+    ProjectConfig cfg;
+    fs::path tomlPath = root / "sp.toml";
+    if (fs::exists(tomlPath, ec) && cfg.loadFromFile(tomlPath.string()) &&
+        !cfg.getPackage().name.empty()) {
+        opts.projectName = cfg.getPackage().name;
+    }
+
+    fs::path resolvedOut = outputDir.empty() ? (root / "docs") : fs::path(outputDir);
+    opts.outputDir = resolvedOut.string();
+    res.outputDir = opts.outputDir;
+
+    doc::DocGenerator gen(opts);
+    fs::path srcDir = root / "src";
+    std::string inputPath = (fs::exists(srcDir, ec) && fs::is_directory(srcDir, ec))
+                                ? srcDir.string()
+                                : root.string();
+
+    if (!gen.generate(inputPath, opts.outputDir)) {
+        res.errorMessage = "Documentation generation failed for: " + inputPath;
+        return res;
+    }
+
+    auto modules = gen.extractModulesFromDirectory(inputPath);
+    res.modulesDocumented = modules.size();
+    res.success = true;
+    return res;
+}
+
 } // namespace sp::spm
 

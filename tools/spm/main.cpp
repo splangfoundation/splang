@@ -36,6 +36,9 @@ void printHelp() {
               << "  update              Update project dependencies according to sp.toml\n"
               << "  build               Compile current package and its dependencies\n"
               << "  run [args...]       Compile and immediately run package binary\n"
+              << "  test [options]      Discover and run @test suites in the package\n"
+              << "  fmt [--check]       Format .sp source files in the package\n"
+              << "  doc [-o <dir>]      Generate Markdown/HTML documentation for package\n"
               << "  clean               Remove build artifacts (target/ directory)\n"
               << "  verify              Verify package lockfile integrity and cryptographic checksums\n"
               << "  tree                Display transitive dependency tree and version conflict diagnostics\n"
@@ -600,6 +603,82 @@ int handleSearch(int argc, char* argv[]) {
     return 0;
 }
 
+int handleTest(int argc, char* argv[]) {
+    std::string filter;
+    bool verbose = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--verbose" || arg == "-v") {
+            verbose = true;
+        } else if (arg == "--filter" && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (!arg.starts_with("-") && filter.empty()) {
+            filter = std::string(arg);
+        }
+    }
+    auto suite = sp::spm::BuildOrchestrator::test(".", filter, verbose);
+    std::cout << "Ran " << suite.total << " test(s): "
+              << suite.passed << " passed, " << suite.failed << " failed.\n";
+    for (const auto& r : suite.results) {
+        if (!r.passed || verbose) {
+            std::cout << "  [" << (r.passed ? "PASS" : "FAIL") << "] " << r.name;
+            if (!r.message.empty()) std::cout << " - " << r.message;
+            std::cout << "\n";
+        }
+    }
+    return suite.isSuccess() ? 0 : 1;
+}
+
+int handleFmt(int argc, char* argv[]) {
+    bool checkOnly = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--check") checkOnly = true;
+    }
+    auto res = sp::spm::BuildOrchestrator::format(".", checkOnly);
+    if (!res.errorMessage.empty()) {
+        std::cerr << "error: " << res.errorMessage << "\n";
+        return 1;
+    }
+    if (checkOnly) {
+        if (res.filesChanged > 0) {
+            std::cerr << "Formatting needed for " << res.filesChanged << " file(s):\n";
+            for (const auto& f : res.changedFiles) std::cerr << "  " << f << "\n";
+            return 1;
+        }
+        std::cout << "All " << res.filesChecked << " file(s) are properly formatted.\n";
+        return 0;
+    }
+    std::cout << "Checked " << res.filesChecked << " file(s), formatted "
+              << res.filesChanged << " file(s).\n";
+    return 0;
+}
+
+int handleDoc(int argc, char* argv[]) {
+    std::string outDir;
+    bool html = true;
+    bool md = true;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if ((arg == "-o" || arg == "--out") && i + 1 < argc) {
+            outDir = argv[++i];
+        } else if (arg == "--md-only") {
+            html = false;
+            md = true;
+        } else if (arg == "--html-only") {
+            html = true;
+            md = false;
+        }
+    }
+    auto res = sp::spm::BuildOrchestrator::doc(".", outDir, html, md);
+    if (!res.success) {
+        std::cerr << "error: " << res.errorMessage << "\n";
+        return 1;
+    }
+    std::cout << "Generated documentation for " << res.modulesDocumented
+              << " module(s) in " << res.outputDir << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -654,6 +733,18 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "run") {
         return handleRun(argc, argv);
+    }
+
+    if (cmd == "test") {
+        return handleTest(argc, argv);
+    }
+
+    if (cmd == "fmt") {
+        return handleFmt(argc, argv);
+    }
+
+    if (cmd == "doc") {
+        return handleDoc(argc, argv);
     }
 
     if (cmd == "clean") {
