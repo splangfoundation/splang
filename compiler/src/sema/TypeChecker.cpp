@@ -1714,6 +1714,7 @@ void TypeChecker::visit(const ast::VarDeclStmt& node) {
         }
     }
 
+    m_varDeclTypes[&node] = varType;
     auto sym = std::make_shared<VariableSymbol>(name, varType, node.getLocation(), node.isConst());
     if (!m_symbolTable.define(sym)) {
         m_diagnostics.reportError("E1004", "Duplicate declaration of variable '" + name + "' in this scope", node.getLocation());

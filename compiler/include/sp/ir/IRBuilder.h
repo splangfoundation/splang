@@ -613,9 +613,12 @@ private:
         ~TempCallRecorder();
     };
 
-    // Loop control flow targets for break / continue
+    // Loop control flow targets for break / continue (and scope depths at loop entry)
     std::vector<std::string> m_breakStack;
     std::vector<std::string> m_continueStack;
+    std::vector<size_t> m_breakScopeDepths;
+    std::vector<size_t> m_continueScopeDepths;
+    std::vector<IRValuePtr> m_matchSubjectHolders;
 
     // Phase 3 slice B (pro-4.0.0): try/catch/finally + throw lowering.
     // A TryFrame records the control-flow targets of one lexically

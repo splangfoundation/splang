@@ -35,6 +35,12 @@ public:
         return m_typeCtx.getError();
     }
 
+    [[nodiscard]] TypePtr getVarDeclType(const ast::VarDeclStmt* decl) const {
+        auto it = m_varDeclTypes.find(decl);
+        if (it != m_varDeclTypes.end()) return it->second;
+        return nullptr;
+    }
+
     // Phase 3: overload resolution target recorded for a CallExpr, so IRBuilder
     // can emit the mangled name of the overload sema picked (the callee name
     // alone is ambiguous once same-name overloads exist). Nullptr when the
@@ -146,6 +152,7 @@ private:
     ast::Edition m_edition{ast::Edition::Edition2026};
 
     std::unordered_map<const ast::ExpressionNode*, TypePtr> m_nodeTypes;
+    std::unordered_map<const ast::VarDeclStmt*, TypePtr> m_varDeclTypes;
     std::unordered_map<const ast::CallExpr*, std::shared_ptr<FunctionSymbol>> m_nodeCallTargets;
     std::vector<LambdaScopeFrame> m_lambdaCaptureStack;
     std::unordered_map<const ast::LambdaExpr*, std::vector<LambdaCaptureInfo>> m_lambdaCaptures;

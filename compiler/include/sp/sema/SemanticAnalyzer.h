@@ -44,6 +44,10 @@ public:
         return m_typeChecker.getNodeType(expr);
     }
 
+    [[nodiscard]] TypePtr getVarDeclType(const ast::VarDeclStmt* decl) const {
+        return m_typeChecker.getVarDeclType(decl);
+    }
+
     [[nodiscard]] std::shared_ptr<FunctionSymbol> getCallTarget(const ast::CallExpr* expr) const {
         return m_typeChecker.getCallTarget(expr);
     }

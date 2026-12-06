@@ -107,6 +107,9 @@ std::unique_ptr<IRModule> IRBuilder::build(const ast::Program& program, const st
     m_scopes.clear();
     m_breakStack.clear();
     m_continueStack.clear();
+    m_breakScopeDepths.clear();
+    m_continueScopeDepths.clear();
+    m_matchSubjectHolders.clear();
     m_currentClass = nullptr;
 
     // Build VTables and Class layouts
@@ -3048,6 +3051,9 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
             m_weakLocalAllocas.insert(varAddr);
             if (initVal) {
                 initVal = emitWeakCreate(initVal);
+            } else if (valType && valType->isPointer()) {
+                m_currentBlock->addInstruction(
+                    std::make_shared<StoreInst>(std::make_shared<ConstantNull>(valType), varAddr));
             }
         } else {
             // Phase 6 slice C: the +1 return convention — a fresh +1
@@ -3055,36 +3061,46 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
             // without an extra retain; borrowed values are retained.
             // Phase 7 slice C: adopt the stored value so the scope pop
             // below does not release it (no-op unless it is +1).
-            adoptTempValue(initVal);
-            if (initVal && !isFreshPlusOneExpr(*node.getInitializer())) {
-                auto retainCall = std::make_shared<CallInst>(
-                    IRType::getVoid(),
-                    "sp_rt_retain",
-                    std::vector<IRValuePtr>{initVal}
-                );
-                m_currentBlock->addInstruction(retainCall);
+            if (initVal) {
+                adoptTempValue(initVal);
+                if (!isFreshPlusOneExpr(*node.getInitializer())) {
+                    auto retainCall = std::make_shared<CallInst>(
+                        IRType::getVoid(),
+                        "sp_rt_retain",
+                        std::vector<IRValuePtr>{initVal}
+                    );
+                    m_currentBlock->addInstruction(retainCall);
+                }
+            } else if (valType && valType->isPointer()) {
+                m_currentBlock->addInstruction(
+                    std::make_shared<StoreInst>(std::make_shared<ConstantNull>(valType), varAddr));
             }
         }
     }
 
-    // Phase 9 slice A: a tagged-union local owns its payload — the
-    // scope drop releases it (see emitScopeDrops). A fresh +1
-    // initializer is adopted without a second retain; a borrowed one
-    // is retained into the variable. (No-init locals are NOT
-    // registered: the alloca is uninitialized, and dropping it would
-    // release garbage bits. The first assignment then owns the
-    // release of the old value via AssignExpr, and the final value
-    // leaks one share — a known, leak-only gap, see the slice doc.)
-    if (!isRefCounted && node.hasInitializer()) {
-        auto initSemaType = m_sema.getNodeType(node.getInitializer());
-        if (initSemaType && taggedUnionHasOwnedPayload(initSemaType)) {
+    // Phase 9 slice A / v4.1.1 Phase 3: a tagged-union local owns its
+    // payload — the scope drop releases it (see emitScopeDrops). Both
+    // initialized and uninitialized locals (e.g. `Result<Foo, string> r;`)
+    // are registered: uninitialized locals are zero-initialized so
+    // AssignExpr and scope drops never read garbage stack bits and the
+    // final payload never leaks.
+    if (!isRefCounted) {
+        auto declSemaType = resolveWithActiveTypeArgs(
+            node.hasInitializer() ? m_sema.getNodeType(node.getInitializer())
+                                  : m_sema.getVarDeclType(&node));
+        if (declSemaType && taggedUnionHasOwnedPayload(declSemaType)) {
+            std::string tuBase = tuStructBaseName(declSemaType->toString());
             if (!m_taggedUnionScopes.empty()) {
-                m_taggedUnionScopes.back().push_back(
-                    {node.getName(), varAddr, tuStructBaseName(initSemaType->toString())});
+                m_taggedUnionScopes.back().push_back({node.getName(), varAddr, tuBase});
             }
-            adoptTempValue(initVal);
-            if (initVal && !isFreshPlusOneExpr(*node.getInitializer())) {
-                emitRetainTaggedUnionPayload(initVal, initSemaType);
+            if (node.hasInitializer()) {
+                adoptTempValue(initVal);
+                if (initVal && !isFreshPlusOneExpr(*node.getInitializer())) {
+                    emitRetainTaggedUnionPayload(initVal, declSemaType);
+                }
+            } else {
+                int32_t emptyTag = (tuBase == "Option") ? 1 : 0;
+                emitPopulateTaggedUnion(varAddr, tuBase, emptyTag, nullptr);
             }
         }
     }
@@ -3169,6 +3185,8 @@ void IRBuilder::visit(const ast::WhileStmt& node) {
     // Body
     m_breakStack.push_back(endBB->getName());
     m_continueStack.push_back(condBB->getName());
+    m_breakScopeDepths.push_back(m_refCountedScopes.size());
+    m_continueScopeDepths.push_back(m_refCountedScopes.size());
 
     setInsertPoint(bodyBB);
     node.getBody().accept(*this);
@@ -3178,6 +3196,8 @@ void IRBuilder::visit(const ast::WhileStmt& node) {
 
     m_breakStack.pop_back();
     m_continueStack.pop_back();
+    m_breakScopeDepths.pop_back();
+    m_continueScopeDepths.pop_back();
 
     setInsertPoint(endBB);
 }
@@ -3191,6 +3211,8 @@ void IRBuilder::visit(const ast::DoWhileStmt& node) {
 
     m_breakStack.push_back(endBB->getName());
     m_continueStack.push_back(condBB->getName());
+    m_breakScopeDepths.push_back(m_refCountedScopes.size());
+    m_continueScopeDepths.push_back(m_refCountedScopes.size());
 
     setInsertPoint(bodyBB);
     node.getBody().accept(*this);
@@ -3200,6 +3222,8 @@ void IRBuilder::visit(const ast::DoWhileStmt& node) {
 
     m_breakStack.pop_back();
     m_continueStack.pop_back();
+    m_breakScopeDepths.pop_back();
+    m_continueScopeDepths.pop_back();
 
     setInsertPoint(condBB);
     // Phase 7 slice C: same rule as the while condition — releases
@@ -3256,6 +3280,8 @@ void IRBuilder::visit(const ast::ForStmt& node) {
     // Body
     m_breakStack.push_back(endBB->getName());
     m_continueStack.push_back(stepBB->getName());
+    m_breakScopeDepths.push_back(m_refCountedScopes.size());
+    m_continueScopeDepths.push_back(m_refCountedScopes.size());
 
     setInsertPoint(bodyBB);
     node.getBody().accept(*this);
@@ -3265,6 +3291,8 @@ void IRBuilder::visit(const ast::ForStmt& node) {
 
     m_breakStack.pop_back();
     m_continueStack.pop_back();
+    m_breakScopeDepths.pop_back();
+    m_continueScopeDepths.pop_back();
 
     // Step
     setInsertPoint(stepBB);
@@ -3334,6 +3362,8 @@ void IRBuilder::visit(const ast::ForInStmt& node) {
 
             m_breakStack.push_back(endBB->getName());
             m_continueStack.push_back(stepBB->getName());
+            m_breakScopeDepths.push_back(m_refCountedScopes.size());
+            m_continueScopeDepths.push_back(m_refCountedScopes.size());
 
             node.getBody().accept(*this);
 
@@ -3343,6 +3373,8 @@ void IRBuilder::visit(const ast::ForInStmt& node) {
 
             m_breakStack.pop_back();
             m_continueStack.pop_back();
+            m_breakScopeDepths.pop_back();
+            m_continueScopeDepths.pop_back();
             popScope();
 
             // Step: i++
@@ -3577,6 +3609,8 @@ void IRBuilder::visit(const ast::ForInStmt& node) {
 
     m_breakStack.push_back(endBB->getName());
     m_continueStack.push_back(stepBB->getName());
+    m_breakScopeDepths.push_back(m_refCountedScopes.size());
+    m_continueScopeDepths.push_back(m_refCountedScopes.size());
 
     node.getBody().accept(*this);
 
@@ -3586,6 +3620,8 @@ void IRBuilder::visit(const ast::ForInStmt& node) {
 
     m_breakStack.pop_back();
     m_continueStack.pop_back();
+    m_breakScopeDepths.pop_back();
+    m_continueScopeDepths.pop_back();
     popScope();
 
     // 7. Step block: idx++
@@ -3618,6 +3654,7 @@ void IRBuilder::visit(const ast::SwitchStmt& node) {
 
     auto endBB = createBlock("switch_end");
     m_breakStack.push_back(endBB->getName());
+    m_breakScopeDepths.push_back(m_refCountedScopes.size());
 
     const auto& cases = node.getCases();
     size_t numCases = cases.size();
@@ -3700,6 +3737,7 @@ void IRBuilder::visit(const ast::SwitchStmt& node) {
     }
 
     m_breakStack.pop_back();
+    m_breakScopeDepths.pop_back();
     setInsertPoint(endBB);
 }
 
@@ -3801,14 +3839,14 @@ void IRBuilder::visit(const ast::MatchStmt& node) {
     auto subjPayloadIt = m_tempPayloadOwners.find(subjVal);
     if (subjPayloadIt != m_tempPayloadOwners.end()) subjTempPayload = subjPayloadIt->second;
     bool subjWasTemp = adoptTempValue(subjVal);
+    IRValuePtr matchReleaseVal = subjTempPayload ? subjTempPayload : (subjWasTemp ? subjVal : nullptr);
+    bool matchSyncScope = (matchReleaseVal != nullptr) && !inAsyncSM();
+    bool matchAsyncHolder = (matchReleaseVal != nullptr) && inAsyncSM();
     auto releaseSubjectTemp = [&]() {
         if (!m_currentBlock || m_currentBlock->hasTerminator()) return;
-        if (subjTempPayload) {
+        if (matchReleaseVal) {
             m_currentBlock->addInstruction(std::make_shared<CallInst>(
-                IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{subjTempPayload}));
-        } else if (subjWasTemp) {
-            m_currentBlock->addInstruction(std::make_shared<CallInst>(
-                IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{subjVal}));
+                IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{matchReleaseVal}));
         }
     };
     popTempScope();
@@ -3824,6 +3862,18 @@ void IRBuilder::visit(const ast::MatchStmt& node) {
         setInsertPoint(endBB);
         releaseSubjectTemp();
         return;
+    }
+
+    if (matchSyncScope) {
+        auto keepAlloca = std::make_shared<AllocaInst>(
+            IRType::getPointer(), m_currentFunction->nextTempName("match_subj_keep"));
+        m_currentFunction->getEntryBlock()->addInstruction(keepAlloca);
+        m_currentBlock->addInstruction(std::make_shared<StoreInst>(matchReleaseVal, keepAlloca));
+        pushScope();
+        m_refCountedScopes.back().push_back({"__match_subj", keepAlloca});
+        m_matchSubjectHolders.push_back(matchReleaseVal);
+    } else if (matchAsyncHolder) {
+        m_matchSubjectHolders.push_back(matchReleaseVal);
     }
 
     std::vector<IRBasicBlock*> testBBs;
@@ -3959,7 +4009,15 @@ void IRBuilder::visit(const ast::MatchStmt& node) {
     }
 
     setInsertPoint(endBB);
-    releaseSubjectTemp();
+    if (matchSyncScope) {
+        m_matchSubjectHolders.pop_back();
+        popScope();
+    } else if (matchAsyncHolder) {
+        m_matchSubjectHolders.pop_back();
+        releaseSubjectTemp();
+    } else {
+        releaseSubjectTemp();
+    }
 }
 
 void IRBuilder::visit(const ast::ReturnStmt& node) {
@@ -4050,6 +4108,12 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
             // scope pop below does not release it.
             adoptTempValue(rawRetVal);
             if (finallyTarget) {
+                for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                    if (*it) {
+                        m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                            IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                    }
+                }
                 auto flagSlot = getOrCreateReturnPendingSlot();
                 m_currentBlock->addInstruction(std::make_shared<StoreInst>(
                     std::make_shared<ConstantInt>(IRType::getInt1(), 1), flagSlot));
@@ -4059,10 +4123,22 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
             }
             popTempScope();
             emitAllFunctionDrops();
+            for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                if (*it) {
+                    m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                }
+            }
             m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_asyncSM->finishBB->getName()));
         } else {
             popTempScope();
             if (finallyTarget) {
+                for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                    if (*it) {
+                        m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                            IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                    }
+                }
                 auto flagSlot = getOrCreateReturnPendingSlot();
                 m_currentBlock->addInstruction(std::make_shared<StoreInst>(
                     std::make_shared<ConstantInt>(IRType::getInt1(), 1), flagSlot));
@@ -4070,6 +4146,12 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
                 return;
             }
             emitAllFunctionDrops();
+            for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                if (*it) {
+                    m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                }
+            }
             m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_asyncSM->finishBB->getName()));
         }
         return;
@@ -4107,6 +4189,13 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
             adoptTempValue(rawRetVal);
             emitRefReturnRetain(*node.getValue(), retVal);
 
+            for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                if (*it) {
+                    m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                }
+            }
+
             auto slot = getOrCreateReturnValueSlot();
             if (slot && retVal) {
                 m_currentBlock->addInstruction(std::make_shared<StoreInst>(retVal, slot));
@@ -4126,6 +4215,12 @@ void IRBuilder::visit(const ast::ReturnStmt& node) {
             auto flagSlot = getOrCreateReturnPendingSlot();
             m_currentBlock->addInstruction(std::make_shared<StoreInst>(
                 std::make_shared<ConstantInt>(IRType::getInt1(), 1), flagSlot));
+            for (auto it = m_matchSubjectHolders.rbegin(); it != m_matchSubjectHolders.rend(); ++it) {
+                if (*it) {
+                    m_currentBlock->addInstruction(std::make_shared<CallInst>(
+                        IRType::getVoid(), "sp_rt_release", std::vector<IRValuePtr>{*it}));
+                }
+            }
         }
         popTempScope();
         m_currentBlock->addInstruction(std::make_shared<BranchInst>(finallyTarget->getName()));
@@ -4183,7 +4278,9 @@ void IRBuilder::visit(const ast::BreakStmt& node) {
                 return;
             }
         }
-        if (!m_refCountedScopes.empty()) {
+        if (!m_breakScopeDepths.empty()) {
+            emitThrowScopeDrops(m_breakScopeDepths.back());
+        } else if (!m_refCountedScopes.empty()) {
             emitScopeDrops(m_refCountedScopes.size() - 1);
         }
         m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_breakStack.back()));
@@ -4201,7 +4298,9 @@ void IRBuilder::visit(const ast::ContinueStmt& node) {
                 return;
             }
         }
-        if (!m_refCountedScopes.empty()) {
+        if (!m_continueScopeDepths.empty()) {
+            emitThrowScopeDrops(m_continueScopeDepths.back());
+        } else if (!m_refCountedScopes.empty()) {
             emitScopeDrops(m_refCountedScopes.size() - 1);
         }
         m_currentBlock->addInstruction(std::make_shared<BranchInst>(m_continueStack.back()));
@@ -11881,8 +11980,16 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     }
     auto prevScopes = std::move(m_scopes);
     auto prevRefCountedScopes = std::move(m_refCountedScopes);
+    auto prevTaggedUnionScopes = std::move(m_taggedUnionScopes);
+    auto prevBreakScopeDepths = std::move(m_breakScopeDepths);
+    auto prevContinueScopeDepths = std::move(m_continueScopeDepths);
+    auto prevMatchSubjectHolders = std::move(m_matchSubjectHolders);
     m_scopes.clear();
     m_refCountedScopes.clear();
+    m_taggedUnionScopes.clear();
+    m_breakScopeDepths.clear();
+    m_continueScopeDepths.clear();
+    m_matchSubjectHolders.clear();
 
     auto lambdaFunc = m_module->createFunction(lambdaName, retIRType, lambdaParams);
     m_currentFunction = lambdaFunc;
@@ -12020,6 +12127,10 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     popScope();
     m_scopes = std::move(prevScopes);
     m_refCountedScopes = std::move(prevRefCountedScopes);
+    m_taggedUnionScopes = std::move(prevTaggedUnionScopes);
+    m_breakScopeDepths = std::move(prevBreakScopeDepths);
+    m_continueScopeDepths = std::move(prevContinueScopeDepths);
+    m_matchSubjectHolders = std::move(prevMatchSubjectHolders);
     m_tempScopes = std::move(savedTempScopes);
     m_tempScopeFunction = savedTempScopeFunction;
     m_tempBranchScopes = std::move(savedTempBranchScopes);
