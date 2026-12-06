@@ -37,9 +37,13 @@ public:
     [[nodiscard]] bool hasErrors() const noexcept { return !m_errors.empty(); }
     [[nodiscard]] const std::vector<std::string>& getErrors() const noexcept { return m_errors; }
 
+    // v4.1.1 Phase 3: conservative ARC retain/release elision toggle & counters
+    void setArcElisionEnabled(bool enabled) noexcept { m_arcElisionEnabled = enabled; }
+    [[nodiscard]] bool isArcElisionEnabled() const noexcept { return m_arcElisionEnabled; }
+    [[nodiscard]] size_t getElidedRetainReleasePairs() const noexcept { return m_elidedRetainReleasePairs; }
+
     // Phase 8 slice E: the escape summaries computed by build()
-    // (nullptr before build() runs). Advisory only — see the member
-    // comment above.
+    // (nullptr before build() runs).
     [[nodiscard]] const sema::EscapeAnalysis* getEscapeAnalysis() const noexcept {
         return m_escapeAnalysis.get();
     }
@@ -307,7 +311,13 @@ private:
     // §0.2). The summaries are kept for future phases (stack
     // allocation) and for the `spc sema` diagnostic; the getter is
     // the consumption point.
+    // v4.1.1 Phase 3: EscapeAnalysis-backed conservative ARC retain/release
+    // elision for provably non-escaping, non-reassigned local aliases.
     std::unique_ptr<sema::EscapeAnalysis> m_escapeAnalysis;
+    bool m_arcElisionEnabled{true};
+    size_t m_elidedRetainReleasePairs{0};
+    const ast::FunctionDecl* m_currentFunctionDecl{nullptr};
+    bool canElideLocalAliasRetainRelease(const ast::VarDeclStmt& node) const;
 
     // Guards a C string-runtime call: every argument that must be a string
     // is checked against its sema type. A `char` (or other non-string,

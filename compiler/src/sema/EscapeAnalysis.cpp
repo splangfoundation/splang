@@ -8,9 +8,14 @@ namespace sp::sema {
 // FunctionEscapeSummary Implementation
 // ----------------------------------------------------------------------------
 
-void FunctionEscapeSummary::recordVariable(const std::string& name, bool isRef) {
-    if (m_variables.find(name) == m_variables.end()) {
-        m_variables[name] = VarEscapeInfo{name, EscapeState::LocalNonEscaping, isRef, {}};
+void FunctionEscapeSummary::recordVariable(const std::string& name, bool isRef, bool isParam) {
+    auto it = m_variables.find(name);
+    if (it == m_variables.end()) {
+        m_variables[name] = VarEscapeInfo{
+            name, EscapeState::LocalNonEscaping, isRef, false, isParam, 1, {}};
+    } else {
+        it->second.declCount += 1;
+        if (isRef) it->second.isReferenceType = true;
     }
 }
 
@@ -20,6 +25,23 @@ void FunctionEscapeSummary::markEscaping(const std::string& name, const std::str
         it->second.state = EscapeState::GlobalEscaping;
         it->second.escapeReasons.push_back(reason);
     }
+}
+
+void FunctionEscapeSummary::markReassigned(const std::string& name) {
+    auto it = m_variables.find(name);
+    if (it != m_variables.end()) {
+        it->second.isReassigned = true;
+    }
+}
+
+bool FunctionEscapeSummary::canElideAlias(const std::string& aliasName, const std::string& sourceName) const {
+    const auto* aliasInfo = getVariableInfo(aliasName);
+    const auto* sourceInfo = getVariableInfo(sourceName);
+    if (!aliasInfo || !sourceInfo) return false;
+    if (aliasInfo->isParameter || aliasInfo->declCount != 1) return false;
+    if (aliasInfo->state != EscapeState::LocalNonEscaping || aliasInfo->isReassigned) return false;
+    if (sourceInfo->declCount != 1 || sourceInfo->isReassigned) return false;
+    return true;
 }
 
 bool FunctionEscapeSummary::escapes(const std::string& name) const {
@@ -52,6 +74,7 @@ EscapeAnalysis::EscapeAnalysis(const TypeChecker* typeChecker)
 
 void EscapeAnalysis::analyze(const ast::Program& program) {
     m_summaries.clear();
+    m_fnSummaries.clear();
     program.accept(*this);
 }
 
@@ -60,6 +83,15 @@ void EscapeAnalysis::analyzeFunction(const ast::FunctionDecl& fnDecl) {
     FunctionEscapeSummary summary(fnName);
     m_currentSummary = &summary;
     m_aliasGraph.clear();
+
+    for (const auto& param : fnDecl.getParams()) {
+        const auto& pt = param.getType();
+        bool isRef = (pt != "int" && pt != "float" && pt != "double" && pt != "bool" &&
+                      pt != "char" && pt != "void" && pt != "int8" && pt != "uint8" &&
+                      pt != "int16" && pt != "uint16" && pt != "int32" && pt != "uint32" &&
+                      pt != "int64" && pt != "uint64");
+        summary.recordVariable(param.getName(), isRef, /*isParam=*/true);
+    }
 
     if (fnDecl.hasBody()) {
         fnDecl.getBody()->accept(*this);
@@ -74,6 +106,7 @@ void EscapeAnalysis::analyzeFunction(const ast::FunctionDecl& fnDecl) {
 
     propagateAliases();
 
+    m_fnSummaries[&fnDecl] = summary;
     m_summaries[fnName] = std::move(summary);
     m_currentSummary = nullptr;
 }
@@ -84,6 +117,21 @@ const FunctionEscapeSummary* EscapeAnalysis::getSummary(const std::string& funcN
         return &it->second;
     }
     return nullptr;
+}
+
+const FunctionEscapeSummary* EscapeAnalysis::getSummary(const ast::FunctionDecl* fnDecl) const {
+    if (!fnDecl) return nullptr;
+    auto it = m_fnSummaries.find(fnDecl);
+    if (it != m_fnSummaries.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+bool EscapeAnalysis::canElideAlias(const ast::FunctionDecl* fnDecl, const std::string& aliasName,
+                                   const std::string& sourceName) const {
+    const auto* summary = getSummary(fnDecl);
+    return summary && summary->canElideAlias(aliasName, sourceName);
 }
 
 bool EscapeAnalysis::escapes(const std::string& funcName, const std::string& varName) const {
@@ -226,6 +274,13 @@ void EscapeAnalysis::visit(const ast::BinaryExpr& node) {
 }
 
 void EscapeAnalysis::visit(const ast::UnaryExpr& node) {
+    if (m_currentSummary && node.getOp() == lexer::TokenType::Amp) {
+        std::vector<std::string> addrVars;
+        collectIdentifiers(&node.getOperand(), addrVars);
+        for (const auto& v : addrVars) {
+            m_currentSummary->markEscaping(v, "address taken");
+        }
+    }
     node.getOperand().accept(*this);
 }
 
@@ -301,6 +356,7 @@ void EscapeAnalysis::visit(const ast::AssignExpr& node) {
                 m_currentSummary->markEscaping(var, "stored to outer scope or global variable " + lhsName);
             }
         } else {
+            m_currentSummary->markReassigned(lhsName);
             for (const auto& var : rhsVars) {
                 m_aliasGraph[lhsName].insert(var);
             }
@@ -411,6 +467,10 @@ void EscapeAnalysis::visit(const ast::ForStmt& node) {
 
 void EscapeAnalysis::visit(const ast::ForInStmt& node) {
     node.getIterable().accept(*this);
+    if (m_currentSummary && m_lambdaShadowStack.empty()) {
+        m_currentSummary->recordVariable(node.getVarName(), true);
+        m_currentSummary->markReassigned(node.getVarName());
+    }
     node.getBody().accept(*this);
 }
 
@@ -454,6 +514,9 @@ void EscapeAnalysis::visit(const ast::ContinueStmt&) {}
 void EscapeAnalysis::visit(const ast::TryCatchStmt& node) {
     node.getTryBlock().accept(*this);
     for (const auto& c : node.getCatches()) {
+        if (m_currentSummary && m_lambdaShadowStack.empty()) {
+            m_currentSummary->recordVariable(c.getName(), true);
+        }
         c.getBody().accept(*this);
     }
     if (node.hasFinally() && node.getFinallyBlock()) {
@@ -462,6 +525,13 @@ void EscapeAnalysis::visit(const ast::TryCatchStmt& node) {
 }
 
 void EscapeAnalysis::visit(const ast::ThrowStmt& node) {
+    if (m_currentSummary) {
+        std::vector<std::string> thrownVars;
+        collectIdentifiers(&node.getExpr(), thrownVars);
+        for (const auto& var : thrownVars) {
+            m_currentSummary->markEscaping(var, "thrown from function");
+        }
+    }
     node.getExpr().accept(*this);
 }
 

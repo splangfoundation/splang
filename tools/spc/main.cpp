@@ -106,6 +106,7 @@ void printHelp() {
               << "  --link <lib>    Link a native library by bare name (e.g. --link mini -> -lmini); repeatable\n"
               << "  -l <lib>        Same as --link <lib> (also -l<lib>)\n"
               << "  --stdlib <path> Specify custom standard library directory path\n"
+              << "  --no-arc-elision Disable EscapeAnalysis retain/release elision in IR\n"
 
               << "  -h, --help      Display this help message\n"
               << "  -v, --version   Display compiler version information\n";
@@ -691,6 +692,7 @@ int main(int argc, char* argv[]) {
         bool watchMode = false;
         bool emitObjOnly = false;
         bool emitIROnly = false;
+        bool noArcElision = false;
         sp::ast::Edition edition = sp::ast::Edition::Edition2026;
         bool explicitEdition = false;
         std::vector<std::string> includeDirs;
@@ -760,6 +762,8 @@ int main(int argc, char* argv[]) {
             } else if (arg == "--debug") {
                 debugMode = true;
                 optLevel = "-O0";
+            } else if (arg == "--no-arc-elision") {
+                noArcElision = true;
             } else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" || arg == "-Os" || arg == "-Oz") {
                 optLevel = std::string(arg);
             } else if (arg == "--target" && i + 1 < argc) {
@@ -956,6 +960,7 @@ int main(int argc, char* argv[]) {
         // 4. Intermediate Representation (SP IR)
         std::string modName = fs::path(filename).stem().string();
         sp::ir::IRBuilder irBuilder(sema);
+        irBuilder.setArcElisionEnabled(!noArcElision);
         auto irModule = irBuilder.build(*program, modName);
 
         if (!irModule) {

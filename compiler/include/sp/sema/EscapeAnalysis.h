@@ -23,6 +23,9 @@ struct VarEscapeInfo {
     std::string name;
     EscapeState state{EscapeState::LocalNonEscaping};
     bool isReferenceType{false};
+    bool isReassigned{false};
+    bool isParameter{false};
+    size_t declCount{0};
     std::vector<std::string> escapeReasons;
 };
 
@@ -34,8 +37,10 @@ public:
     [[nodiscard]] const std::string& getFunctionName() const noexcept { return m_functionName; }
     void setFunctionName(std::string name) { m_functionName = std::move(name); }
 
-    void recordVariable(const std::string& name, bool isRef);
+    void recordVariable(const std::string& name, bool isRef, bool isParam = false);
     void markEscaping(const std::string& name, const std::string& reason);
+    void markReassigned(const std::string& name);
+    [[nodiscard]] bool canElideAlias(const std::string& aliasName, const std::string& sourceName) const;
     [[nodiscard]] bool escapes(const std::string& name) const;
     [[nodiscard]] EscapeState getEscapeState(const std::string& name) const;
     [[nodiscard]] const std::unordered_map<std::string, VarEscapeInfo>& getVariables() const noexcept {
@@ -57,7 +62,10 @@ public:
     void analyzeFunction(const ast::FunctionDecl& fnDecl);
 
     [[nodiscard]] const FunctionEscapeSummary* getSummary(const std::string& funcName) const;
+    [[nodiscard]] const FunctionEscapeSummary* getSummary(const ast::FunctionDecl* fnDecl) const;
     [[nodiscard]] bool escapes(const std::string& funcName, const std::string& varName) const;
+    [[nodiscard]] bool canElideAlias(const ast::FunctionDecl* fnDecl, const std::string& aliasName,
+                                     const std::string& sourceName) const;
     [[nodiscard]] EscapeState getEscapeState(const std::string& funcName, const std::string& varName) const;
     [[nodiscard]] const std::unordered_map<std::string, FunctionEscapeSummary>& getAllSummaries() const noexcept {
         return m_summaries;
@@ -115,6 +123,7 @@ private:
 
     const TypeChecker* m_typeChecker{nullptr};
     std::unordered_map<std::string, FunctionEscapeSummary> m_summaries;
+    std::unordered_map<const ast::FunctionDecl*, FunctionEscapeSummary> m_fnSummaries;
     FunctionEscapeSummary* m_currentSummary{nullptr};
     std::unordered_map<std::string, std::unordered_set<std::string>> m_aliasGraph;
     std::vector<std::unordered_set<std::string>> m_lambdaShadowStack;

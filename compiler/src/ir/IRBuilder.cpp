@@ -110,6 +110,8 @@ std::unique_ptr<IRModule> IRBuilder::build(const ast::Program& program, const st
     m_breakScopeDepths.clear();
     m_continueScopeDepths.clear();
     m_matchSubjectHolders.clear();
+    m_elidedRetainReleasePairs = 0;
+    m_currentFunctionDecl = nullptr;
     m_currentClass = nullptr;
 
     // Build VTables and Class layouts
@@ -184,6 +186,27 @@ std::unique_ptr<IRModule> IRBuilder::build(const ast::Program& program, const st
 // - If a function with the destructor name already exists (a user
 //   method named `destructor` mangles to exactly that name), nothing
 //   is generated — the pre-existing NewExpr lookup already uses it.
+bool IRBuilder::canElideLocalAliasRetainRelease(const ast::VarDeclStmt& node) const {
+    if (!m_arcElisionEnabled || !m_escapeAnalysis || !m_currentFunctionDecl) return false;
+    if (inAsyncSM() || node.isWeak() || !node.hasInitializer()) return false;
+    const auto* idExpr = dynamic_cast<const ast::IdentifierExpr*>(node.getInitializer());
+    if (!idExpr) return false;
+    const std::string& srcName = idExpr->getName();
+    if (srcName == "this") return false;
+    // Source must resolve to a non-weak local or parameter in m_scopes
+    // (never an implicit `this` field or global).
+    IRValuePtr srcSlot = nullptr;
+    for (auto it = m_scopes.rbegin(); it != m_scopes.rend(); ++it) {
+        auto found = it->find(srcName);
+        if (found != it->end()) {
+            srcSlot = found->second.first;
+            break;
+        }
+    }
+    if (!srcSlot || isWeakLocalSlot(srcSlot)) return false;
+    return m_escapeAnalysis->canElideAlias(m_currentFunctionDecl, node.getName(), srcName);
+}
+
 void IRBuilder::emitClassDestructors() {
     if (!m_vtableBuilder || !m_module) return;
 
@@ -2844,6 +2867,8 @@ void IRBuilder::visit(const ast::FunctionDecl& node) {
 
     auto func = m_module->createFunction(llvmFunctionName(node), returnType, params);
     m_currentFunction = func;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = &node;
     // Phase 2 slice B2: remember whether this is an `async fn` so
     // visit(AwaitExpr) knows whether await may lower here. Restored at
     // the end of this function; methods and generic specializations do
@@ -2879,6 +2904,7 @@ void IRBuilder::visit(const ast::FunctionDecl& node) {
             // fails on the recorded errors).
             popScope();
             m_inAsyncFunction = prevAsync;
+            m_currentFunctionDecl = prevFunctionDecl;
             m_currentFunction = nullptr;
             m_currentBlock = nullptr;
             return;
@@ -2891,6 +2917,7 @@ void IRBuilder::visit(const ast::FunctionDecl& node) {
         asyncSMEnd();
         popScope();
         m_inAsyncFunction = prevAsync;
+        m_currentFunctionDecl = prevFunctionDecl;
         m_currentFunction = nullptr;
         m_currentBlock = nullptr;
         return;
@@ -2961,6 +2988,7 @@ void IRBuilder::visit(const ast::FunctionDecl& node) {
 
     popScope();
     m_inAsyncFunction = prevAsync;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentFunction = nullptr;
     m_currentBlock = nullptr;
 }
@@ -3060,8 +3088,8 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
     }
 
     if (isRefCounted && !m_refCountedScopes.empty()) {
-        m_refCountedScopes.back().push_back({node.getName(), varAddr});
         if (node.isWeak()) {
+            m_refCountedScopes.back().push_back({node.getName(), varAddr});
             // Phase 8 slice C: a `weak` local's slot holds a header
             // pointer, not a strong share. Mark the slot so scope
             // drops release it with sp_rt_weak_release, and store
@@ -3078,7 +3106,16 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
                 m_currentBlock->addInstruction(
                     std::make_shared<StoreInst>(std::make_shared<ConstantNull>(valType), varAddr));
             }
+        } else if (initVal && !isFreshPlusOneExpr(*node.getInitializer()) &&
+                   std::dynamic_pointer_cast<ConstantNull>(initVal) == nullptr &&
+                   canElideLocalAliasRetainRelease(node)) {
+            // v4.1.1 Phase 3: EscapeAnalysis proves this non-escaping,
+            // non-reassigned local alias borrows an outliving,
+            // non-reassigned owner in the same function — elide the
+            // redundant sp_rt_retain and scope-drop sp_rt_release.
+            ++m_elidedRetainReleasePairs;
         } else {
+            m_refCountedScopes.back().push_back({node.getName(), varAddr});
             // Phase 6 slice C: the +1 return convention — a fresh +1
             // initializer (new, or a factory call result) is adopted
             // without an extra retain; borrowed values are retained.
@@ -3113,18 +3150,23 @@ void IRBuilder::visit(const ast::VarDeclStmt& node) {
             node.hasInitializer() ? m_sema.getNodeType(node.getInitializer())
                                   : m_sema.getVarDeclType(&node));
         if (declSemaType && taggedUnionHasOwnedPayload(declSemaType)) {
-            std::string tuBase = tuStructBaseName(declSemaType->toString());
-            if (!m_taggedUnionScopes.empty()) {
-                m_taggedUnionScopes.back().push_back({node.getName(), varAddr, tuBase});
-            }
-            if (node.hasInitializer()) {
-                adoptTempValue(initVal);
-                if (initVal && !isFreshPlusOneExpr(*node.getInitializer())) {
-                    emitRetainTaggedUnionPayload(initVal, declSemaType);
-                }
+            if (node.hasInitializer() && initVal && !isFreshPlusOneExpr(*node.getInitializer()) &&
+                canElideLocalAliasRetainRelease(node)) {
+                ++m_elidedRetainReleasePairs;
             } else {
-                int32_t emptyTag = (tuBase == "Option") ? 1 : 0;
-                emitPopulateTaggedUnion(varAddr, tuBase, emptyTag, nullptr);
+                std::string tuBase = tuStructBaseName(declSemaType->toString());
+                if (!m_taggedUnionScopes.empty()) {
+                    m_taggedUnionScopes.back().push_back({node.getName(), varAddr, tuBase});
+                }
+                if (node.hasInitializer()) {
+                    adoptTempValue(initVal);
+                    if (initVal && !isFreshPlusOneExpr(*node.getInitializer())) {
+                        emitRetainTaggedUnionPayload(initVal, declSemaType);
+                    }
+                } else {
+                    int32_t emptyTag = (tuBase == "Option") ? 1 : 0;
+                    emitPopulateTaggedUnion(varAddr, tuBase, emptyTag, nullptr);
+                }
             }
         }
     }
@@ -5102,6 +5144,8 @@ void IRBuilder::compileConstructor(const ast::ClassDecl& classDecl, const ast::F
 
     auto func = m_module->createFunction(mangledName, IRType::getVoid(), params);
     m_currentFunction = func;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = ctorDecl;
     auto entryBB = func->createBasicBlock("entry");
     setInsertPoint(entryBB);
     pushScope();
@@ -5154,6 +5198,7 @@ void IRBuilder::compileConstructor(const ast::ClassDecl& classDecl, const ast::F
 
     popScope();
     m_currentClass = nullptr;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentFunction = nullptr;
     m_currentBlock = nullptr;
 }
@@ -5186,6 +5231,8 @@ void IRBuilder::compileMethod(const ast::ClassDecl& classDecl, const ast::Functi
 
     auto func = m_module->createFunction(mangledName, returnType, params);
     m_currentFunction = func;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = &methodDecl;
     // Phase 3 slice C: await inside an async method lowers like in a
     // free async fn. Restored at the end of this function.
     bool prevAsync = m_inAsyncFunction;
@@ -5212,6 +5259,7 @@ void IRBuilder::compileMethod(const ast::ClassDecl& classDecl, const ast::Functi
         if (asyncPrepareBody(decl, mangledName, retSema, paramSema, thisType) < 0) {
             popScope();
             m_inAsyncFunction = prevAsync;
+            m_currentFunctionDecl = prevFunctionDecl;
             m_currentClass = nullptr;
             m_currentFunction = nullptr;
             m_currentBlock = nullptr;
@@ -5227,6 +5275,7 @@ void IRBuilder::compileMethod(const ast::ClassDecl& classDecl, const ast::Functi
         m_asyncSM = std::move(savedAsyncSM);
         popScope();
         m_inAsyncFunction = prevAsync;
+        m_currentFunctionDecl = prevFunctionDecl;
         m_currentClass = nullptr;
         m_currentFunction = nullptr;
         m_currentBlock = nullptr;
@@ -5281,6 +5330,7 @@ void IRBuilder::compileMethod(const ast::ClassDecl& classDecl, const ast::Functi
 
     popScope();
     m_inAsyncFunction = prevAsync;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentClass = nullptr;
     m_currentFunction = nullptr;
     m_currentBlock = nullptr;
@@ -5307,6 +5357,8 @@ void IRBuilder::compileSpecializedConstructor(
 
     auto func = m_module->createFunction(mangledName, IRType::getVoid(), params);
     m_currentFunction = func;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = ctorDecl;
     auto entryBB = func->createBasicBlock("entry");
     setInsertPoint(entryBB);
     pushScope();
@@ -5364,6 +5416,7 @@ void IRBuilder::compileSpecializedConstructor(
 
     popScope();
     m_currentClass = nullptr;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentFunction = nullptr;
     m_currentBlock = nullptr;
 }
@@ -5400,6 +5453,8 @@ void IRBuilder::compileSpecializedMethod(
 
     auto func = m_module->createFunction(mangledName, returnType, params);
     m_currentFunction = func;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = &methodDecl;
     // Phase 3 slice C: await inside an async (specialized) method
     // lowers like in a free async fn. Restored at the end.
     bool prevAsync = m_inAsyncFunction;
@@ -5432,6 +5487,7 @@ void IRBuilder::compileSpecializedMethod(
             m_activeTypeParams = std::move(prevTypeParams);
             m_activeTypeArgs = std::move(prevTypeArgs);
             m_inAsyncFunction = prevAsync;
+            m_currentFunctionDecl = prevFunctionDecl;
             m_currentClass = nullptr;
             m_currentFunction = nullptr;
             m_currentBlock = nullptr;
@@ -5449,6 +5505,7 @@ void IRBuilder::compileSpecializedMethod(
         m_activeTypeParams = std::move(prevTypeParams);
         m_activeTypeArgs = std::move(prevTypeArgs);
         m_inAsyncFunction = prevAsync;
+        m_currentFunctionDecl = prevFunctionDecl;
         m_currentClass = nullptr;
         m_currentFunction = nullptr;
         m_currentBlock = nullptr;
@@ -5505,6 +5562,7 @@ void IRBuilder::compileSpecializedMethod(
     m_activeTypeParams = std::move(prevTypeParams);
     m_activeTypeArgs = std::move(prevTypeArgs);
     m_inAsyncFunction = prevAsync;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentClass = nullptr;
     m_currentFunction = nullptr;
     m_currentBlock = nullptr;
@@ -5545,10 +5603,14 @@ void IRBuilder::compileSpecializedFunction(
     auto func = m_module->createFunction(mangledName, returnType, params);
     auto* prevFunc = m_currentFunction;
     auto* prevBlock = m_currentBlock;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = &fnDecl;
     auto prevScopes = std::move(m_scopes);
     auto prevRefScopes = std::move(m_refCountedScopes);
+    auto prevTUScopes = std::move(m_taggedUnionScopes);
     m_scopes.clear();
     m_refCountedScopes.clear();
+    m_taggedUnionScopes.clear();
 
     m_currentFunction = func;
     // Phase 3 slice C: await inside an async generic specialization
@@ -5574,8 +5636,10 @@ void IRBuilder::compileSpecializedFunction(
         if (asyncPrepareBody(decl, mangledName, retSema, paramSema, nullptr) < 0) {
             popScope();
             m_inAsyncFunction = prevAsync;
+            m_currentFunctionDecl = prevFunctionDecl;
             m_scopes = std::move(prevScopes);
             m_refCountedScopes = std::move(prevRefScopes);
+            m_taggedUnionScopes = std::move(prevTUScopes);
             m_currentFunction = prevFunc;
             m_currentBlock = prevBlock;
             m_asyncSM = std::move(savedAsyncSM);
@@ -5590,8 +5654,10 @@ void IRBuilder::compileSpecializedFunction(
         m_asyncSM = std::move(savedAsyncSM);
         popScope();
         m_inAsyncFunction = prevAsync;
+        m_currentFunctionDecl = prevFunctionDecl;
         m_scopes = std::move(prevScopes);
         m_refCountedScopes = std::move(prevRefScopes);
+        m_taggedUnionScopes = std::move(prevTUScopes);
         m_currentFunction = prevFunc;
         m_currentBlock = prevBlock;
         return;
@@ -5638,8 +5704,10 @@ void IRBuilder::compileSpecializedFunction(
 
     popScope();
     m_inAsyncFunction = prevAsync;
+    m_currentFunctionDecl = prevFunctionDecl;
     m_scopes = std::move(prevScopes);
     m_refCountedScopes = std::move(prevRefScopes);
+    m_taggedUnionScopes = std::move(prevTUScopes);
     m_currentFunction = prevFunc;
     m_currentBlock = prevBlock;
 }
@@ -12015,6 +12083,8 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     // Save previous function context and scope stack
     auto prevFunc = m_currentFunction;
     auto prevBlock = m_currentBlock;
+    const ast::FunctionDecl* prevFunctionDecl = m_currentFunctionDecl;
+    m_currentFunctionDecl = nullptr;
     auto savedTempScopes = std::move(m_tempScopes);
     auto savedTempScopeFunction = m_tempScopeFunction;
     auto savedTempBranchScopes = std::move(m_tempBranchScopes);
@@ -12047,6 +12117,8 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     m_breakScopeDepths.clear();
     m_continueScopeDepths.clear();
     m_matchSubjectHolders.clear();
+    m_elidedRetainReleasePairs = 0;
+    m_currentFunctionDecl = nullptr;
 
     auto lambdaFunc = m_module->createFunction(lambdaName, retIRType, lambdaParams);
     m_currentFunction = lambdaFunc;
@@ -12191,6 +12263,7 @@ void IRBuilder::visit(const ast::LambdaExpr& node) {
     m_tempScopes = std::move(savedTempScopes);
     m_tempScopeFunction = savedTempScopeFunction;
     m_tempBranchScopes = std::move(savedTempBranchScopes);
+    m_currentFunctionDecl = prevFunctionDecl;
     m_currentFunction = prevFunc;
     m_currentBlock = prevBlock;
     m_lambdaOuterVars.pop_back();
